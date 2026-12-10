@@ -1,14 +1,15 @@
+import argparse
 import asyncio
 import json
 
 import httpx
 import time
 
-async def main():
+async def main(url):
     async with httpx.AsyncClient() as client:
         async with client.stream(
             "GET",
-            "http://127.0.0.1:8000/stream"
+            url
         ) as response:
             recv_timestamps = []
             latencies = []
@@ -26,5 +27,19 @@ async def main():
             for i in range(n):
                 print(f"index={i}, event interval={recv_timestamps[i]-recv_timestamps[i-1] if i > 0 else ' --'} ns, generate_to_receive={latencies[i]} ns")
 
-
-asyncio.run(main())
+if __name__ == "__main__":
+    urls = {
+        "direct": "http://127.0.0.1:8000/stream",
+        "pull": "http://127.0.0.1:8001/proxy/pull",
+        "queue": "http://127.0.0.1:8001/proxy/queue",
+    }
+    parser = argparse.ArgumentParser(description="Measure SSE streaming latency.")
+    parser.add_argument(
+        "mode",
+        choices=tuple(urls),
+        nargs="?",
+        default="pull",
+        help="streaming route to use (default: pull)",
+    )
+    args = parser.parse_args()
+    asyncio.run(main(urls[args.mode]))
