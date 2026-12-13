@@ -25,9 +25,7 @@ async for chunk in response.aiter_raw():
         try:
             usage_parser.feed(chunk)
         except MeteringError:
-            metering_enabled = False
             record_metering_error()
-            usage_parser.clear()
     await response_queue.put(chunk)
 ```
 - Parser 需要攒包
