@@ -1,0 +1,25 @@
+# Mini LLM Gateway — Mock Engine Requirements
+
+## 1. 目的
+
+为 Gateway 提供可控、可观测、可重复的模拟推理后端， 无需 GPU 或真实模型。
+
+## 2. 支持功能
+
+- 可配置 TTFT、TPOT、输出长度
+- 可配置的启动延迟，并且在启动完成前 /health 返回未就绪
+- 延迟随并发变化，用 T(b) 让 TPOT 随 running 数增大而变长
+- 生成任务和 HTTP 发送解耦（真实的 vLLM 就是如此，不管客户端读多快都会继续生成）
+- 返回 Final Usage 和 Continuous Usage
+- 断开连接后停止生成，再加一个“不传播取消”的对照开关
+- 3 到 4 种故障：开始前就报错、中途截断、生成卡住、缺少 Final Usage
+- 聚合指标：running、waiting、generation tokens 和 aborted 计数，指标名和 vLLM 保持一致
+
+
+## 3. 接口
+
+| Interface | Requirement |
+|---|---|
+| POST /v1/chat/completions | 接收 Gateway 使用的模型、messages、输出上限、stream 和 stream_options；返回 OpenAI-compatible SSE |
+| GET /health | 服务健康检查 |
+| GET /metrics | 暴露模拟 Engine 的聚合指标 |

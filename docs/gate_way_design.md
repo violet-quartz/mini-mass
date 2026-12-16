@@ -1,60 +1,102 @@
-# 网关设计文档
+# Mini LLM Gateway — Design Document
 
-## 设计前需要想清楚的问题
+## 1. 目标
 
-1. 流式代理怎么做到不缓冲？ 网关从上游收到一个 token，多快能转发给客户端？中间哪些环节可能会攒批？
-2. 怎么检测客户端断开？ 检测到之后，怎么取消发往 vLLM 的上游请求？用什么方式验证 vLLM 那边真的中止了请求？
-3. 配额状态放在哪里？ 单进程时放内存就够了。但如果你为了绕开 GIL 起多个 worker，或者网关部署多个副本，配额状态要怎么共享？TPM 限流还有一个特殊的难点：请求发出时，你并不知道它最终会生成多少 token，怎么办？
-4. 在哪一层计量？ 计量数据以谁为准？流式请求中途断开时怎么计费？
-5. 连接池怎么配置？ 上游连接池的大小、超时（连接超时、首 token 超时、两个 token 之间的超时）分别设多少？为什么 LLM 服务不能只设一个总超时？
+**目标**：实现轻量的 OpenAI-compatible LLM Gateway，支持低延迟 SSE 流式代理、API Key 鉴权、多租户 RPM/TPM 限流、请求取消传播、Token 计量及连接资源管理；
+
+**范围**：Python + FastAPI + asyncio + HTTPX + SQLite；单 Worker、单 vLLM Backend、HTTP/1.1；先支持单模型、文本 Chat Completion、单输出序列（n=1）。
+
+**非目标**：多副本一致性、动态路由、完整生产级计费/支付、跨重启额度恢复、严格滚动 60 秒 TPM 保证、完整 OpenAI API 覆盖。工具调用、多模态、多输出序列及 HTTP/2 暂不纳入基础验收。
 
 
-## 架构图
+## 2. 架构
 
-## 接口清单
+![整体架构](infra.svg)
 
-## 限流算法
 
-## 流式代理怎么做到不缓冲？网关从上游收到一个 Token，多快能转发给客户端？中间哪些环节可能会攒批
+## 3. 请求链路
 
-### 设计目标
-
-这里的不缓冲
-
-流失代理做到不缓冲。这里的 “不缓冲”，不包括 TCP 传输、HTTP Paser、UTF-8 Incremental Decoder、SSE Parser 中自带的缓冲，是说在这之外的应用层上不做其他缓冲。将从上游收到的 token 尽快转给客户端。
-
-### 条件限定
-
-单个 Gateway 进程。
-单个 vLLM 后端。
-上游和下游均使用 HTTP/1.1 + SSE。
-Gateway 不需要修改模型生成的内容。
-暂不考虑鉴权、限流、计费、请求取消和异常重试。
-需要考虑多个并发请求以及慢速客户端。
-
-### 设计方案
-
-我理解这里的“不缓冲” 意为在应用层不做可以避免的攒包，拿到 chunk data 后尽快转发。
-
-数据转发粒度： 不进行 SSE 层的编解码，将已获取的 HTTP 层数据尽快转发，转发粒度是 HTTP 层数据包
-
-考虑到慢速客户端，添加 queue，防止慢速客户端背压影响 vllm server，forward 逻辑
-
-```python
-queue = asyncio.Queue()
-
-async def reader():
-    async for chunk in upstream:
-        await queue.put(chunk)
-
-async def writer():
-    while True:
-        chunk = await queue.get()
-        await downstream.send(chunk)
+```text
+Client 
+  │ POST /v1/chat/completions (stream=true)
+Authentication
+  |
+Concurrency Limiter
+  |
+RPM/TPM Rate Limiting - Reservation
+  ｜
+Reader
+  ｜
+Writer -> Client
+  ｜
+SSE Parser -> Usage State 
+  | 
+Settlement
+  |
+Usage Store (SQLite) / Metrics / Logs
 ```
 
-每个 TCP 连接对应一个 Queue，存在一个连接池，
+## 4. 接口清单
 
-每个并发请求，首先从 连接池中找到空闲 TCP 连接进行使用，如果连接池用尽，新建连接（在符合最大连接数的条件下）。
+| Interface | Purpose |
+|---|---|
+| POST /v1/chat/completions | Bearer API Key、模型与消息校验、流式推理代理 |
+| GET /health | Gateway 进程健康检查，不承诺后端可用 |
+| GET /metrics | Gateway 聚合监控指标 |
+| Upstream POST /v1/chat/completions | vLLM 或 Mock Engine 推理接口 |
+| Upstream GET /metrics | Engine 聚合观测与受控对账 |
 
-中间可能攒包的缓解，TCP 传输、HTTP Paser 不可避免的攒包，asyncio 调度产生的攒包
+API Key 到 tenant_id 的映射及配额通过配置提供；不记录明文密钥。内部 request_id 全局唯一，与上游请求 ID 关联（具体传播方式待验证）。
+
+## 5. 5 个设计问题
+
+1. 流式代理怎么做到不缓冲？ 网关从上游收到一个 token，多快能转发给客户端？中间哪些环节可能会攒批？
+
+转发 HTTP 客户端交付的原始 Body Bytes，不等待完整 SSE Event、不重新编码。
+
+中间可能赞批的环节有：
+- vLLM engine 到 vLLM API Server 间通过 queue 来传输 token
+- vLLM API Server 对 token 进行解码
+- Gateway upstream client 从 vLLM API Server 读取回复的过程
+- Gateway upstream client 从收到回复到写入客户端的处理过程
+
+2. 怎么检测客户端断开？ 检测到之后，怎么取消发往 vLLM 的上游请求？用什么方式验证 vLLM 那边真的中止了请求？
+
+如果客户端是主动断开，Starlette 框架能够监听到客户端的 http.disconnect，知道客户端已断开。
+如果客户端是突然中断，gateway httpserver 可以通过发送 heart beat 信号，看能否正常写入，判断客户端是否还在线。
+
+监测到之后，关闭发往 vLLM 的上游请求。通过 vLLM 的日志查看请求是否中止。
+
+3. 配额状态放在哪里？ 单进程时放内存就够了。但如果你为了绕开 GIL 起多个 worker，或者网关部署多个副本，配额状态要怎么共享？TPM 限流还有一个特殊的难点：请求发出时，你并不知道它最终会生成多少 token，怎么办？
+
+单进程时，配额状态放在内存。如果起了多个 worker 或者网关部署了多个版本，配额状态放在 Usage Store（SQLite 中）。
+
+TPM 按逻辑 Input + Output Tokens 计量，如果 request 中指定了 max_tokens 参数，output tokens 按照 max_tokens 预估，如果没有指定，我们在这里约定 output tokens 按照 8192 来计算。之后拿到真实输出后，再进行返还或补扣。
+
+
+4. 在哪一层计量？ 计量数据以谁为准？流式请求中途断开时怎么计费？
+
+在 gateway 中计量，每个请求在收到上游回复后，会调用 SSE Parser 来解析 vLLM API 的输出，找到其中的 Continuous Usage 和 Final Usage，更新请求的 Usage state，在请求结束/中断/取消时，对之前的预留配额进行结算。
+
+流失请求中途断开时，因为不知道引擎真实生成 token 数量，所以按照之前预留配额结算。
+
+5. 连接池怎么配置？ 上游连接池的大小、超时（连接超时、首 token 超时、两个 token 之间的超时）分别设多少？为什么 LLM 服务不能只设一个总超时？
+
+连接池通过 httpx.AsyncClient() 来配置。
+
+关于连接池的大小：可以根据 Little Law 估计连接池容量：
+
+平均连接占用数量 = 请求速率 * 平均请求耗时 = 请求速率 * (TTFT + (输出长度 - 1) * TPOT)
+
+连接池大小 = 平均连接占用数量 * alpha， alpha=1.5，是流量余量系数，应对正常的流量波动
+
+先设连接超时为 3s、首 token 超时为 5s、两 token 之间的超时为 5s，这里的首 token 和两 token 我们在第一个版本中简化为 first-output 和 inter-output 的时间，之后可根据实际情况进行调整。可以再设一个总超时时间。
+
+对于流式方式，我们希望客户能够平稳的收到回复，且首 token 回复尽量快，所以需要设置多个超时时间，而不是只设一个总超时。
+
+## 6. 限流算法选择
+
+RPM/TPM 使用独立 Token Bucket + Lazy Refill，速率分别为 RPM/60 和 TPM/60，Capacity 独立配置，初始满桶作为默认建议。
+
+返还前先 refill，再将未用额度加回并限制在 Capacity 内；超出预留时记录异常并补扣，允许负余额债务由 refill 偿还。延迟返还会改变标准 Token Bucket 的 B+rT 上界，可以接受
+
