@@ -8,7 +8,13 @@
 
 - 可配置 TTFT、TPOT、输出长度
 - 可配置的启动延迟，并且在启动完成前 /health 返回未就绪
+- 可配置最大运行数
 - 延迟随并发变化，用 T(b) 让 TPOT 随 running 数增大而变长
+```math
+T(b) \approx \frac{W + b \cdot s \cdot \text{kv\_per\_token}}{BW}
+```
+T(b) 是 decode 阶段的单步耗时，在 memory bound 的情况下上述公式成立，其中 W 为模型权重（去掉 embedding 参数）数据量，b 为 batch size，s 为 seq_len，$`s\cdot\text{kv\_per\_token}`$ 为每个请求的 KV Cache 读取量，BW 为显存带宽。
+
 - 生成任务和 HTTP 发送解耦（真实的 vLLM 就是如此，不管客户端读多快都会继续生成）
 - 返回 Final Usage 和 Continuous Usage
 - 断开连接后停止生成，再加一个“不传播取消”的对照开关
@@ -23,3 +29,13 @@
 | POST /v1/chat/completions | 接收 Gateway 使用的模型、messages、输出上限、stream 和 stream_options；返回 OpenAI-compatible SSE |
 | GET /health | 服务健康检查 |
 | GET /metrics | 暴露模拟 Engine 的聚合指标 |
+
+## 4. 其他
+1. 配置如何传入？
+全局参数（启动延迟、并发容量等）用环境变量；单个请求的参数（输出长度、注入哪种故障等）用请求头。
+
+2. Mock 如何得知客户端已经断开？
+- 客户端正常关闭连接：uvicorn 能感知到，并生成 http.disconnect
+- 网络突然断开，没有发出 FIN：服务端什么都感知不到。只有写入失败，或者 TCP keepalive 和超时机制触发时，才会发现连接已断。
+
+检测到断开后，HTTP Server 会通知引擎停掉生成任务。

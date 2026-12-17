@@ -25,11 +25,11 @@ Concurrency Limiter
   |
 RPM/TPM Rate Limiting - Reservation
   ｜
-Reader
+Read
+  ｜
+SSE Parser -> Usage State
   ｜
 Writer -> Client
-  ｜
-SSE Parser -> Usage State 
   | 
 Settlement
   |
@@ -98,5 +98,25 @@ TPM 按逻辑 Input + Output Tokens 计量，如果 request 中指定了 max_tok
 
 RPM/TPM 使用独立 Token Bucket + Lazy Refill，速率分别为 RPM/60 和 TPM/60，Capacity 独立配置，初始满桶作为默认建议。
 
-返还前先 refill，再将未用额度加回并限制在 Capacity 内；超出预留时记录异常并补扣，允许负余额债务由 refill 偿还。延迟返还会改变标准 Token Bucket 的 B+rT 上界，可以接受
+同时满足 RPM 和 TPM 的请求才会被接受。
 
+返还前先 refill，再将未用额度加回并限制在 Capacity 内；超出预留时记录异常并补扣，允许负余额债务由 refill 偿还。延迟返还会改变标准 Token Bucket 的 B+rT 上界，可以接受。
+
+## 7. 其他
+
+1. 每个请求要不要单独拆 Reader 和 Writer 任务？
+当前所用 Starlette 版本（ASGI Spec version 2.3）的 StreamingResponse，在监听到 http.disconnect 后，会取消从上游读取并发送的任务，不一定会关闭 self.body_iterator（如果取消发生时，代码正停在 send 那里等待，此时 generator 正挂起在 yield 处，异常不会传进 generator 内部，它的 finally 就不会执行。要等到 generator 被垃圾回收时，它才会被关闭），需要在 stream_response() 的 finally 中显式关闭 body iterator。 
+
+可以不拆分 Reader 和 Writer 任务，使用 StreamingResponse 加 generator 即可，SSE Parser 可以放在同一个 generator 中
+
+
+2. 准入时，输入 token 数怎么得到？
+gateway 自己加载一个 tokenizer，当前版本只支持单模型，加载该模型的 tokenizer 和 chat template。tokenizer 放到线程池中执行。
+
+3. 默认的 8192 只用来算预留，还是真的会注入到上游请求里？
+
+8192 只是用来算预留，不会注入到上游请求中。这里的 8192 应该是历史 output tokens 的 95% 分位数，目前假设这个值是 8192，大部分请求都不会超过这个值，如果超过了的话，最终结算的时候还是实际值，并且 TPM 债务需要偿还。 
+
+如果真的注入到上游请求中限制生成长度，可能会影响模型效果。
+
+TPM 是计量型限流，不能防止后端被突发负载冲垮；后端保护交给并发上限来做。
