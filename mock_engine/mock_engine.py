@@ -31,8 +31,8 @@ class ChatMessage(BaseModel):
     content: str
 
 class StreamOptions(BaseModel):
-    include_usage: bool = True
-    continuous_usage_stats: bool = True
+    include_usage: bool = False
+    continuous_usage_stats: bool = False
 
 
 class ChatCompletionRequest(BaseModel):
@@ -92,34 +92,42 @@ def count_prompt_tokens(tokenizer, messages: List[ChatMessage]) -> int:
 
 
 async def generate(body: ChatCompletionRequest, stream_options: StreamOptions, request_id: str, tokenizer):
-    created = int(time.time())
+    loop = asyncio.get_running_loop()
+    created = loop.time() + ttft
     base_response = {
         "id":request_id,
         "object": "chat.completion.chunk",
-        "created":created,
-        "model":"mock",
+        "model":body.model,
+        "created": int(time.time() + ttft)
     }
-    _, prompt_tokens = await asyncio.gather(
-        asyncio.sleep(ttft),
-        asyncio.to_thread(count_prompt_tokens, tokenizer, body.messages),
-    )
+    prompt_tokens = count_prompt_tokens(tokenizer, body.messages)
     delta = ChatCompletionContent(role="assistant")
     payload = ChatCompletionResponse(
         **base_response,
         choices=[ChatCompletionChoice(index=0, delta=delta)],
         usage=_generate_usage(stream_options, prompt_tokens, 0, "continuous_usage")
     )
+    payload2 = ChatCompletionResponse(
+        **base_response,
+        choices=[ChatCompletionChoice(index=0, delta=ChatCompletionContent(content="bcd "))],
+        usage=_generate_usage(stream_options, prompt_tokens, 1, "continuous_usage")
+    )
+    now = loop.time()
+    asyncio.sleep(created-now)
     yield f"data: {payload.model_dump_json()}\n\n"
-    for i in range(body.max_tokens):
+    yield f"data: {payload2.model_dump_json()}\n\n"
+
+    for i in range(1, body.max_tokens):
+        next_tick = loop.time() + tpot
         delta = ChatCompletionContent(content="bcd ")
         payload = ChatCompletionResponse(
             **base_response,
             choices=[ChatCompletionChoice(index=0, delta=delta)],
             usage=_generate_usage(stream_options, prompt_tokens, i + 1, "continuous_usage")
         )
+        now = loop.time()
+        await asyncio.sleep(next_tick - now)
         yield f"data: {payload.model_dump_json()}\n\n"
-        if i < body.max_tokens - 1:
-            await asyncio.sleep(tpot)
 
     payload = ChatCompletionResponse(
         **base_response,
