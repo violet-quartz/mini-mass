@@ -105,12 +105,14 @@ RPM/TPM 使用独立 Token Bucket + Lazy Refill，速率分别为 RPM/60 和 TPM
 ## 7. 其他
 
 1. 每个请求要不要单独拆 Reader 和 Writer 任务？
+
 当前所用 Starlette 版本（ASGI Spec version 2.3）的 StreamingResponse，在监听到 http.disconnect 后，会取消从上游读取并发送的任务，不一定会关闭 self.body_iterator（如果取消发生时，代码正停在 send 那里等待，此时 generator 正挂起在 yield 处，异常不会传进 generator 内部，它的 finally 就不会执行。要等到 generator 被垃圾回收时，它才会被关闭），需要在 stream_response() 的 finally 中显式关闭 body iterator。 
 
 可以不拆分 Reader 和 Writer 任务，使用 StreamingResponse 加 generator 即可，SSE Parser 可以放在同一个 generator 中
 
 
 2. 准入时，输入 token 数怎么得到？
+
 gateway 自己加载一个 tokenizer，当前版本只支持单模型，加载该模型的 tokenizer 和 chat template。tokenizer 放到线程池中执行。
 
 3. 默认的 output tokens 为 8192，只用来算预留，还是真的会注入到上游请求里？

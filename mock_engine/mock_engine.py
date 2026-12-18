@@ -1,13 +1,27 @@
 import asyncio
 import os
 import time
-from typing import Literal, List
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal, List, Annotated
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_serializer
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    from transformers import AutoTokenizer
+
+    default_tokenizer = Path(__file__).resolve().parents[1] / "tokenizers" / "Qwen3-8B"
+    tokenizer_name = os.getenv("MOCK_TOKENIZER", str(default_tokenizer))
+    app.state.tokenizer = await asyncio.to_thread(
+        AutoTokenizer.from_pretrained, tokenizer_name
+    )
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 ttft = float(os.getenv("MOCK_TTFT_SECONDS", "1.0"))
 tpot = float(os.getenv("MOCK_TPOT_SECONDS", "0.02"))
@@ -24,11 +38,9 @@ class StreamOptions(BaseModel):
 class ChatCompletionRequest(BaseModel):
     model: str
     messages: List[ChatMessage]
-    output_tokens: int = Field(default=8192)
+    max_tokens: int = Field(default=1024)
     stream: Literal[True]
     stream_options: StreamOptions | None = None
-    request_id: str
-    prompt_tokens: int
 
 class ChatCompletionContent(BaseModel):
     role: str | None = None
@@ -57,41 +69,56 @@ class ChatCompletionResponse(BaseModel):
     usage: ChatCompletionUsage | None = None
 
 
-def _generate_usage(return_usage: bool, prompt_tokens:int, completion_tokens:int):
-    if return_usage:
-        return ChatCompletionUsage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens
-        )
+def _generate_usage(stream_options:StreamOptions, prompt_tokens:int, completion_tokens:int, usage_type:str):
+    if stream_options:
+        if ((stream_options.include_usage and usage_type == "final_usage")
+            or (stream_options.include_usage and stream_options.continuous_usage_stats and usage_type == "continuous_usage")):
+            return ChatCompletionUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens
+            )
     return None
 
 
-async def generate(body: ChatCompletionRequest, stream_options:StreamOptions):
+def count_prompt_tokens(tokenizer, messages: List[ChatMessage]) -> int:
+    token_ids = tokenizer.apply_chat_template(
+        [message.model_dump() for message in messages],
+        tokenize=True,
+        add_generation_prompt=True,
+        return_dict=False,
+    )
+    return len(token_ids)
+
+
+async def generate(body: ChatCompletionRequest, stream_options: StreamOptions, request_id: str, tokenizer):
     created = int(time.time())
     base_response = {
-        "id":body.request_id,
+        "id":request_id,
         "object": "chat.completion.chunk",
         "created":created,
         "model":"mock",
     }
-    await asyncio.sleep(ttft)
+    _, prompt_tokens = await asyncio.gather(
+        asyncio.sleep(ttft),
+        asyncio.to_thread(count_prompt_tokens, tokenizer, body.messages),
+    )
     delta = ChatCompletionContent(role="assistant")
     payload = ChatCompletionResponse(
         **base_response,
         choices=[ChatCompletionChoice(index=0, delta=delta)],
-        usage=_generate_usage(stream_options.continuous_usage_stats, body.prompt_tokens, 0)
+        usage=_generate_usage(stream_options, prompt_tokens, 0, "continuous_usage")
     )
     yield f"data: {payload.model_dump_json()}\n\n"
-    for i in range(body.output_tokens):
+    for i in range(body.max_tokens):
         delta = ChatCompletionContent(content="bcd ")
         payload = ChatCompletionResponse(
             **base_response,
             choices=[ChatCompletionChoice(index=0, delta=delta)],
-            usage=_generate_usage(stream_options.continuous_usage_stats, body.prompt_tokens, i + 1)
+            usage=_generate_usage(stream_options, prompt_tokens, i + 1, "continuous_usage")
         )
         yield f"data: {payload.model_dump_json()}\n\n"
-        if i < body.output_tokens - 1:
+        if i < body.max_tokens - 1:
             await asyncio.sleep(tpot)
 
     payload = ChatCompletionResponse(
@@ -103,15 +130,15 @@ async def generate(body: ChatCompletionRequest, stream_options:StreamOptions):
                 finish_reason="length"
             )
         ],
-        usage=_generate_usage(stream_options.continuous_usage_stats, body.prompt_tokens, body.output_tokens)
+        usage=_generate_usage(stream_options, prompt_tokens, body.max_tokens, "continuous_usage")
     )
     yield f"data: {payload.model_dump_json()}\n\n"
 
-    if stream_options.include_usage:
+    if stream_options and stream_options.include_usage:
         payload = ChatCompletionResponse(
                 **base_response,
                 choices=[],
-                usage=_generate_usage(stream_options.include_usage, body.prompt_tokens, body.output_tokens)
+                usage=_generate_usage(stream_options, prompt_tokens, body.max_tokens, "final_usage")
             )
         yield f"data: {payload.model_dump_json()}\n\n"
 
@@ -119,8 +146,11 @@ async def generate(body: ChatCompletionRequest, stream_options:StreamOptions):
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(body: ChatCompletionRequest):
+async def chat_completions(
+    request: Request,
+    body: ChatCompletionRequest,
+    x_request_id: Annotated[str, Header()]):
     return StreamingResponse(
-        generate(body, body.stream_options or StreamOptions()),
+        generate(body, body.stream_options, x_request_id, request.app.state.tokenizer),
         media_type="text/event-stream"
     )
