@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal, List, Annotated
 
@@ -42,6 +42,7 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int = Field(default=1024)
     stream: Literal[True]
     stream_options: StreamOptions | None = None
+    test_engine_error: bool = False  # 测试用，客户端设置此值为 True，则引擎任务抛出异常
 
 class ChatCompletionContent(BaseModel):
     role: str | None = None
@@ -129,34 +130,47 @@ class OutputCollector:
 
 
 async def engine_generate_output(body: ChatCompletionRequest, request_id: str, output_collector:OutputCollector, tokenizer):
+    output_tokens = 0
     loop = asyncio.get_running_loop()
-    next_tick = loop.time() + ttft
-    created = int(time.time() + ttft)
-    prompt_tokens = count_prompt_tokens(tokenizer, body.messages)
-    output = RequestOutput(
-        request_id=request_id,
-        created=created,
-        prompt_tokens=prompt_tokens,
-        token_ids=[108386],
-        finished=(body.max_tokens==1),
-        finish_reason="length" if body.max_tokens== 1 else None,
-        first_output=True
-    )
-    await asyncio.sleep(next_tick - loop.time())
-    output_collector.put(output)
-
-    for i in range(1, body.max_tokens):
-        next_tick = loop.time() + tpot
+    start = loop.time()
+    try:
+        next_tick = start + ttft
+        created = int(time.time() + ttft)
+        prompt_tokens = await asyncio.to_thread(count_prompt_tokens, tokenizer, body.messages)
         output = RequestOutput(
-                request_id=request_id,
-                created=created,
-                prompt_tokens=prompt_tokens,
-                token_ids=[108386],
-                finished=(body.max_tokens==(i + 1)),
-                finish_reason="length" if body.max_tokens==(i + 1) else None
-            )
+            request_id=request_id,
+            created=created,
+            prompt_tokens=prompt_tokens,
+            token_ids=[108386],
+            finished=(body.max_tokens==1),
+            finish_reason="length" if body.max_tokens== 1 else None,
+            first_output=True
+        )
         await asyncio.sleep(next_tick - loop.time())
         output_collector.put(output)
+        output_tokens += 1
+
+        if body.test_engine_error:
+            raise Exception("Engine error")
+
+        for i in range(1, body.max_tokens):
+            next_tick = start + ttft + tpot * i
+            output = RequestOutput(
+                    request_id=request_id,
+                    created=created,
+                    prompt_tokens=prompt_tokens,
+                    token_ids=[108386],
+                    finished=(body.max_tokens==(i + 1)),
+                    finish_reason="length" if body.max_tokens==(i + 1) else None
+                )
+            await asyncio.sleep(next_tick - loop.time())
+            output_collector.put(output)
+            output_tokens += 1
+    except Exception as ex:
+        output_collector.put(ex)
+        print(f"Request_id={request_id}, Exception happened in engine: {ex}")
+    finally:
+        print(f"Request_id={request_id}, Engine quit generating after {loop.time() - start} seconds with {output_tokens} tokens generated.")
 
 async def convert_to_responses(output: RequestOutput, stream_options: StreamOptions, model: str, tokenizer, completion_tokens:int):
     results = []
@@ -203,10 +217,9 @@ async def convert_to_responses(output: RequestOutput, stream_options: StreamOpti
                     choices=[],
                     usage=_generate_usage(stream_options, output.prompt_tokens, completion_tokens, "final_usage")
                 )
-        results.append(resp3)
+            results.append(resp3)
     return len(output.token_ids), results
 
-    
 
 async def generate_output(body: ChatCompletionRequest, stream_options: StreamOptions, request_id: str, tokenizer):
     output_collector = OutputCollector()
@@ -224,7 +237,17 @@ async def generate_output(body: ChatCompletionRequest, stream_options: StreamOpt
                 break
     finally:
         engine_task.cancel()
-        await engine_task
+        with CancelScope(shield=True), suppress(asyncio.CancelledError):
+            await engine_task
+
+class QueueStreamingResponse(StreamingResponse):
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            # A downstream send can fail while the iterator is suspended at yield.
+            with CancelScope(shield=True):
+                await self.body_iterator.aclose()
 
 
 @app.post("/v1/chat/completions")
@@ -232,7 +255,7 @@ async def chat_completions(
     request: Request,
     body: ChatCompletionRequest,
     x_request_id: Annotated[str, Header()]):
-    return StreamingResponse(
+    return QueueStreamingResponse(
         generate_output(body, body.stream_options, x_request_id, request.app.state.tokenizer),
         media_type="text/event-stream"
     )

@@ -1,0 +1,88 @@
+import argparse
+import asyncio
+import json
+import time
+from uuid import uuid4
+
+import httpx
+
+
+DEFAULT_URL = "http://127.0.0.1:8002/v1/chat/completions"
+CASES = {
+    "basic": {"max_tokens": 20},
+    "single-token": {"max_tokens": 1},
+    "usage": {
+        "max_tokens": 20,
+        "stream_options": {"include_usage": True},
+    },
+    "continuous-usage": {
+        "max_tokens": 20,
+        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+    },
+    "disconnect": {
+        "max_tokens": 20,
+        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+    },
+    # 服务端和客户端的内核 TCP 缓冲区会先吸收大量 chunk。每个 chunk 只有约 200 字节，缓冲区能装下几千个，所以只是稍微读慢一点，根本看不到合并发生。
+    "slow-reader": { # 同时设置 MOCK_TPOT_SECONDS=0.00， read_delay=51
+        "max_tokens": 50_000,
+        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+    },
+    "engine-error": {
+        "max_tokens": 20,
+        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        "test_engine_error": True
+    }
+}
+
+
+async def run_case(client: httpx.AsyncClient, url: str, case: str, read_delay: float):
+    request_id = f"{case}-{uuid4().hex}"
+    body = {
+        "model": "Qwen3-8B",
+        "messages": [{"role": "user", "content": "你好"}],
+        "stream": True,
+        **CASES[case],
+    }
+    print(f"[{case}] request_id={request_id}", flush=True)
+    start = time.monotonic_ns()
+    timestamps = []
+    contents = []
+    chunk_cnt = 0
+
+    async with client.stream(
+        "POST", url, headers={"X-Request-ID": request_id}, json=body
+    ) as response:
+        if case == "slow-reader":
+            await asyncio.sleep(read_delay)
+        async for line in response.aiter_lines():
+            if line: 
+                timestamps.append(time.monotonic_ns())
+                contents.append(line)
+                chunk_cnt += 1
+            if case == "disconnect" and chunk_cnt == 5:
+                break
+
+    for i, c in enumerate(contents):
+        if i == 0:
+            print(f'timestamp: {timestamps[i]}, ttft = {timestamps[0] - start} ns, content={c}')
+        else:
+            print(f'timestamp: {timestamps[i]}, tpot = {timestamps[i] - timestamps[i - 1]} ns, content={c}')
+
+
+async def main(url: str, selected_case: str, read_delay: float):
+    cases = CASES if selected_case == "all" else (selected_case,)
+    async with httpx.AsyncClient() as client:
+        for case in cases:
+            await run_case(client, url, case, read_delay)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run Mock Engine streaming test cases.")
+    parser.add_argument("case", nargs="?", choices=("all", *CASES), default="all")
+    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--read-delay", type=float, default=15, help="Slow-reader delay per SSE data event in seconds.")
+    args = parser.parse_args()
+    if not 0 <= args.read_delay < float("inf"):
+        parser.error("--read-delay must be a finite non-negative number")
+    asyncio.run(main(args.url, args.case, args.read_delay))
