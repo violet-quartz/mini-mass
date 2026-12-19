@@ -42,7 +42,6 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int = Field(default=1024)
     stream: Literal[True]
     stream_options: StreamOptions | None = None
-    test_engine_error: bool = False  # 测试用，客户端设置此值为 True，则引擎任务抛出异常
 
 class ChatCompletionContent(BaseModel):
     role: str | None = None
@@ -129,7 +128,7 @@ class OutputCollector:
         return output
 
 
-async def engine_generate_output(body: ChatCompletionRequest, request_id: str, output_collector:OutputCollector, tokenizer):
+async def engine_generate_output(body: ChatCompletionRequest, request_id: str, output_collector:OutputCollector, tokenizer, mock_fault: str | None = None):
     output_tokens = 0
     loop = asyncio.get_running_loop()
     start = loop.time()
@@ -150,8 +149,8 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
         output_collector.put(output)
         output_tokens += 1
 
-        if body.test_engine_error:
-            raise Exception("Engine error")
+        if mock_fault and mock_fault == "ENGINE_ERROR":
+            raise Exception(mock_fault)
 
         for i in range(1, body.max_tokens):
             next_tick = start + ttft + tpot * i
@@ -221,9 +220,9 @@ async def convert_to_responses(output: RequestOutput, stream_options: StreamOpti
     return len(output.token_ids), results
 
 
-async def generate_output(body: ChatCompletionRequest, stream_options: StreamOptions, request_id: str, tokenizer):
+async def generate_output(body: ChatCompletionRequest, stream_options: StreamOptions, request_id: str, tokenizer, mock_fault: str | None = None):
     output_collector = OutputCollector()
-    engine_task = asyncio.create_task(engine_generate_output(body, request_id, output_collector, tokenizer))
+    engine_task = asyncio.create_task(engine_generate_output(body, request_id, output_collector, tokenizer, mock_fault))
     try:
         completion_tokens = 0
         while True:
@@ -254,8 +253,9 @@ class QueueStreamingResponse(StreamingResponse):
 async def chat_completions(
     request: Request,
     body: ChatCompletionRequest,
-    x_request_id: Annotated[str, Header()]):
+    x_request_id: Annotated[str, Header()],
+    x_mock_fault: Annotated[str | None, Header()] = None):
     return QueueStreamingResponse(
-        generate_output(body, body.stream_options, x_request_id, request.app.state.tokenizer),
+        generate_output(body, body.stream_options, x_request_id, request.app.state.tokenizer, x_mock_fault),
         media_type="text/event-stream"
     )

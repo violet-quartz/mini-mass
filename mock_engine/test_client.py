@@ -24,14 +24,13 @@ CASES = {
         "stream_options": {"include_usage": True, "continuous_usage_stats": True},
     },
     # 服务端和客户端的内核 TCP 缓冲区会先吸收大量 chunk。每个 chunk 只有约 200 字节，缓冲区能装下几千个，所以只是稍微读慢一点，根本看不到合并发生。
-    "slow-reader": { # 同时设置 MOCK_TPOT_SECONDS=0.00， read_delay=51
+    "slow-reader": { # 同时设置 MOCK_TPOT_SECONDS=0.001， read_delay=51
         "max_tokens": 50_000,
         "stream_options": {"include_usage": True, "continuous_usage_stats": True},
     },
-    "engine-error": {
+    "engine-error": { # 同时在 headers 中加入 "X-Mock-Fault" = "ENGINE_ERROR"
         "max_tokens": 20,
         "stream_options": {"include_usage": True, "continuous_usage_stats": True},
-        "test_engine_error": True
     }
 }
 
@@ -50,8 +49,12 @@ async def run_case(client: httpx.AsyncClient, url: str, case: str, read_delay: f
     contents = []
     chunk_cnt = 0
 
+    headers = {"X-Request-ID": request_id}
+    if case == "engine-error":
+        headers["X-Mock-Fault"] = "ENGINE_ERROR"
+
     async with client.stream(
-        "POST", url, headers={"X-Request-ID": request_id}, json=body
+        "POST", url, headers=headers, json=body
     ) as response:
         if case == "slow-reader":
             await asyncio.sleep(read_delay)
@@ -81,7 +84,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Mock Engine streaming test cases.")
     parser.add_argument("case", nargs="?", choices=("all", *CASES), default="all")
     parser.add_argument("--url", default=DEFAULT_URL)
-    parser.add_argument("--read-delay", type=float, default=15, help="Slow-reader delay per SSE data event in seconds.")
+    parser.add_argument("--read-delay", type=float, default=15, help="Slow-reader delay before reading.")
     args = parser.parse_args()
     if not 0 <= args.read_delay < float("inf"):
         parser.error("--read-delay must be a finite non-negative number")

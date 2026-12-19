@@ -1,0 +1,181 @@
+# 实验
+
+对 mock_engine 在以下方面进行测试，代码在 /mock_engine/test_client.py
+
+| 场景 | 预期结果 | 用什么来证明 |
+|---|---|---|
+| 开启 include_usage，不开启 continuous_usage_stats |  流正常结束，返回最终的 usage 统计 | 客户端收到 [DONE]，且只有最后一个 chunk 包含 usage |
+| 开启 include_usage，开启 continuous_usage_stats |  流正常结束，返回 usage 统计 | 客户端收到 [DONE]，且每个 chunk 包含 usage |
+| 不开启 include_usage | 流正常结束，不返回 usage 统计 | 客户端收到 [DONE]，且没有包含 usage 统计的 chunk |
+| 收到 5 个 chunk 后客户端断开 | 引擎任务停止生成 | 引擎日志记录最后生成的 token 序号和任务退出时间 |
+| 客户端读得很慢 | 后续 chunk 中出现合并后的多 token delta | 检查客户端输出中的 delta.content，确认单个 chunk 包含多个模拟 token |
+| 引擎任务抛出异常 | 客户端收到错误或连接被关闭，请求不会挂起 | 记录客户端收到的错误或断连，并用超时检测确认请求及时结束 |
+
+
+## 1. 启动 Mock Engine
+
+从仓库根目录安装依赖并启动服务：
+
+```bash
+uv sync
+uv run python -m uvicorn mock_engine.mock_engine:app --port 8002
+```
+
+服务提供 `POST /v1/chat/completions`。启动时会加载 tokenizer，默认读取仓库中的 `tokenizers/Qwen3-8B`。如果本地 tokenizer 放在其他目录，用 `MOCK_TOKENIZER` 指定路径。
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `MOCK_TOKENIZER` | `tokenizers/Qwen3-8B` | tokenizer 的本地目录或 Hugging Face 模型 ID |
+| `MOCK_TTFT_SECONDS` | `1.0` | 从模拟引擎开始执行到计划产出首个 token 的时间，单位为秒 |
+| `MOCK_TPOT_SECONDS` | `0.02` | 后续模拟 token 的计划生成间隔，单位为秒 |
+
+服务启动时读取这些配置。比如要以 200 ms TTFT、1 ms TPOT 启动：
+
+```bash
+MOCK_TTFT_SECONDS=0.2 MOCK_TPOT_SECONDS=0.001 \
+  uv run python -m uvicorn mock_engine.mock_engine:app --port 8002
+```
+
+## 1. 运行测试
+
+另开终端，从仓库根目录执行：
+
+```bash
+uv run python mock_engine/test_client.py basic
+uv run python mock_engine/test_client.py single-token
+uv run python mock_engine/test_client.py usage
+uv run python mock_engine/test_client.py continuous-usage
+uv run python mock_engine/test_client.py disconnect
+uv run python mock_engine/test_client.py slow-reader --read-delay 51
+uv run python mock_engine/test_client.py engine-error
+```
+
+`basic` 测试关闭 usage，`usage` 测试最终统计，`continuous-usage` 测试逐块累计统计。省略用例名或传 `all` 会按顺序运行全部用例。客户端默认连接 `http://127.0.0.1:8002/v1/chat/completions`，可以用 `--url` 覆盖。
+
+- `disconnect` 读到 5 个 SSE 数据块后关闭响应。用客户端打印的 `request_id` 找对应的引擎退出日志。
+- `slow-reader` 请求 50,000 个模拟 token，收到响应头后先暂停读取。`--read-delay` 的单位是秒，默认 15。为增加积压，可用 `MOCK_TPOT_SECONDS=0.001` 重启服务，再跑上面的 51 秒停读用例。恢复读取后，检查相邻内容块的 `usage.completion_tokens` 是否一次增加超过 1。
+- `engine-error` 自动发送 `X-Mock-Fault: ENGINE_ERROR`。引擎异常后，客户端可能以 HTTPX 读取异常退出，可用 `request_id` 对照服务端日志。
+
+## 2. Usage 测试
+
+basic single-token:
+```
+[single-token] request_id=single-token-0530853d648c48f8aaa8999bf4e8a603
+timestamp: 574335127214250, ttft = 1030470042 ns, content=data: {"id":"single-token-0530853d648c48f8aaa8999bf4e8a603","object":"chat.completion.chunk","created":1797654825,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":null}
+timestamp: 574335127335208, tpot = 120958 ns, content=data: {"id":"single-token-0530853d648c48f8aaa8999bf4e8a603","object":"chat.completion.chunk","created":1797654825,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":null}
+timestamp: 574335127407791, tpot = 72583 ns, content=data: {"id":"single-token-0530853d648c48f8aaa8999bf4e8a603","object":"chat.completion.chunk","created":1797654825,"model":"Qwen3-8B","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":null}
+timestamp: 574335127472916, tpot = 65125 ns, content=data: [DONE]
+```
+usage:
+```
+[usage] request_id=usage-9b89f5217a374dad98db4f5b5279bdad
+timestamp: 574365691359375, ttft = 1021658625 ns, content=data: {"id":"usage-9b89f5217a374dad98db4f5b5279bdad","object":"chat.completion.chunk","created":1797654855,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":null}
+timestamp: 574365691493083, tpot = 133708 ns, content=data: {"id":"usage-9b89f5217a374dad98db4f5b5279bdad","object":"chat.completion.chunk","created":1797654855,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":null}
+timestamp: 574365710665291, tpot = 19172208 ns, content=data: {"id":"usage-9b89f5217a374dad98db4f5b5279bdad","object":"chat.completion.chunk","created":1797654855,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":null}
+timestamp: 574365729712041, tpot = 19046750 ns, content=data: {"id":"usage-9b89f5217a374dad98db4f5b5279bdad","object":"chat.completion.chunk","created":1797654855,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":null}
+...
+timestamp: 574366049910250, tpot = 20377334 ns, content=data: {"id":"usage-9b89f5217a374dad98db4f5b5279bdad","object":"chat.completion.chunk","created":1797654855,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":null}
+timestamp: 574366069884125, tpot = 19973875 ns, content=data: {"id":"usage-9b89f5217a374dad98db4f5b5279bdad","object":"chat.completion.chunk","created":1797654855,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":null}
+timestamp: 574366069922541, tpot = 38416 ns, content=data: {"id":"usage-9b89f5217a374dad98db4f5b5279bdad","object":"chat.completion.chunk","created":1797654855,"model":"Qwen3-8B","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":null}
+timestamp: 574366069939333, tpot = 16792 ns, content=data: {"id":"usage-9b89f5217a374dad98db4f5b5279bdad","object":"chat.completion.chunk","created":1797654855,"model":"Qwen3-8B","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":20,"total_tokens":29}}
+timestamp: 574366069954708, tpot = 15375 ns, content=data: [DONE]
+```
+continuous-usage:
+```
+[continuous-usage] request_id=continuous-usage-c68c4fcb7500489d863b7605cfaab9cb
+timestamp: 574454209252916, ttft = 1024514625 ns, content=data: {"id":"continuous-usage-c68c4fcb7500489d863b7605cfaab9cb","object":"chat.completion.chunk","created":1797654944,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}
+timestamp: 574454209341000, tpot = 88084 ns, content=data: {"id":"continuous-usage-c68c4fcb7500489d863b7605cfaab9cb","object":"chat.completion.chunk","created":1797654944,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}
+timestamp: 574454225912416, tpot = 16571416 ns, content=data: {"id":"continuous-usage-c68c4fcb7500489d863b7605cfaab9cb","object":"chat.completion.chunk","created":1797654944,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}
+timestamp: 574454244807541, tpot = 18895125 ns, content=data: {"id":"continuous-usage-c68c4fcb7500489d863b7605cfaab9cb","object":"chat.completion.chunk","created":1797654944,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}
+...
+timestamp: 574454585410208, tpot = 20463250 ns, content=data: {"id":"continuous-usage-c68c4fcb7500489d863b7605cfaab9cb","object":"chat.completion.chunk","created":1797654944,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":20,"total_tokens":29}}
+timestamp: 574454585485750, tpot = 75542 ns, content=data: {"id":"continuous-usage-c68c4fcb7500489d863b7605cfaab9cb","object":"chat.completion.chunk","created":1797654944,"model":"Qwen3-8B","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":9,"completion_tokens":20,"total_tokens":29}}
+timestamp: 574454585893000, tpot = 407250 ns, content=data: {"id":"continuous-usage-c68c4fcb7500489d863b7605cfaab9cb","object":"chat.completion.chunk","created":1797654944,"model":"Qwen3-8B","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":20,"total_tokens":29}}
+timestamp: 574454585964625, tpot = 71625 ns, content=data: [DONE]
+```
+
+## 3. 客户端断开测试
+
+客户端：
+```bash
+python test_client.py disconnect      
+[disconnect] request_id=disconnect-226eb2996ffd46348350ce72c0855484
+timestamp: 574554891079208, ttft = 1024453792 ns, content=data: {"id":"disconnect-226eb2996ffd46348350ce72c0855484","object":"chat.completion.chunk","created":1797655045,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}
+timestamp: 574554891140541, tpot = 61333 ns, content=data: {"id":"disconnect-226eb2996ffd46348350ce72c0855484","object":"chat.completion.chunk","created":1797655045,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}
+timestamp: 574554911379416, tpot = 20238875 ns, content=data: {"id":"disconnect-226eb2996ffd46348350ce72c0855484","object":"chat.completion.chunk","created":1797655045,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}
+timestamp: 574554929582166, tpot = 18202750 ns, content=data: {"id":"disconnect-226eb2996ffd46348350ce72c0855484","object":"chat.completion.chunk","created":1797655045,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}
+timestamp: 574554949985791, tpot = 20403625 ns, content=data: {"id":"disconnect-226eb2996ffd46348350ce72c0855484","object":"chat.completion.chunk","created":1797655045,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}}
+```
+
+服务端日志：
+```
+INFO:     127.0.0.1:65170 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+Request_id=disconnect-226eb2996ffd46348350ce72c0855484, Engine quit generating after 1.0609999999869615 seconds with 4 tokens generated.
+```
+
+## 4. 慢客户端测试
+
+慢客户端测试有一个坑：服务端和客户端的内核 TCP 缓冲区会先吸收大量 chunk。每个 chunk 只有约 200 字节，缓冲区能装下几千个，所以只是稍微读慢一点，根本看不到合并发生。
+
+为了真正触发合并，可以试验下面两种方法：
+1. 增加 max_tokens 数量，降低服务端 TPOT，同时客户端延长等待时间，使得缓冲区无法装下
+2. 缩小 TCP 连接的缓冲区，可以用以下代码进行设置 `socket.SO_RCVBUF`
+```python
+transport = httpx.AsyncHTTPTransport(
+    socket_options=[
+        (socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024),
+    ],
+)
+
+async with httpx.AsyncClient(transport=transport) as client:
+    async with client.stream(
+        "POST", url, headers=headers, json=body
+    ) as response:
+    ...
+```
+
+我们采用第一种方案，设置 max_tokens=50_000, TPOT=0.001s, read_delay=51s:
+
+客户端输出节选：
+
+| SSE 记录 | `delta.content` | 累计 `completion_tokens` |
+| --- | --- | ---: |
+| 合并前的最后一个内容块 | `你好` | 2,162 |
+| 合并后的内容块 | `你好你好你好…`（截断展示） | 50,000 |
+| 最终 usage | | 50,000 |
+| `[DONE]` | | |
+
+单个内容块的累计计数从 2,162 跳到 50,000，说明这一块合并了 **47,838 个模拟 token**。
+
+服务端日志：
+```
+INFO:     127.0.0.1:49153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+Request_id=slow-reader-0515629d8bdc4156a9c24d12dec9ec6c, Engine quit generating after 50.9989999999525 seconds with 50000 tokens generated.
+```
+
+## 5. 引擎抛出异常测试
+
+客户端输出：
+```
+[engine-error] request_id=engine-error-fd30b62bf8c9484a978550f93db4a3d8
+Traceback (most recent call last):
+  File "/Users/flora/code/mini-mass/.venv/lib/python3.14/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
+    yield
+  File "/Users/flora/code/mini-mass/.venv/lib/python3.14/site-packages/httpx/_transports/default.py", line 271, in __aiter__
+    async for part in self._httpcore_stream:
+        yield part
+...
+File "/Users/flora/code/mini-mass/.venv/lib/python3.14/site-packages/httpx/_transports/default.py", line 118, in map_httpcore_exceptions
+    raise mapped_exc(message) from exc
+httpx.RemoteProtocolError: peer closed connection without sending complete message body (incomplete chunked read)  
+```
+
+服务器日志：
+```
+INFO:     127.0.0.1:49403 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+Request_id=engine-error-fd30b62bf8c9484a978550f93db4a3d8, Exception happened in engine: ENGINE_ERROR
+Request_id=engine-error-fd30b62bf8c9484a978550f93db4a3d8, Engine quit generating after 1.0019999999785796 seconds with 1 tokens generated.
+ERROR:    Exception in ASGI application
+Traceback (most recent call last):
+...
+```
