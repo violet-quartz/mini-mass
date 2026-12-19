@@ -6,9 +6,17 @@ from pathlib import Path
 from typing import Literal, List, Annotated
 
 from anyio import CancelScope
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_serializer
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry, 
+    Counter, 
+    Gauge, 
+    generate_latest,
+    disable_created_metrics
+)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -23,9 +31,44 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+registry = CollectorRegistry()
 
 ttft = float(os.getenv("MOCK_TTFT_SECONDS", "1.0"))
 tpot = float(os.getenv("MOCK_TPOT_SECONDS", "0.02"))
+
+MODEL = "Qwen3-8B"
+ENGINE = 0
+labelnames = ["model_name", "engine"]
+
+disable_created_metrics()
+
+running_requests = Gauge(
+    "vllm:num_requests_running",
+    "Number of requests in model execution batches.",
+    labelnames,
+    registry=registry
+)
+
+generation_tokens = Counter(
+    "vllm:generation_tokens_total",
+    "Number of generation tokens processed.",
+    labelnames=labelnames,
+    registry=registry
+)
+
+prompt_tokens_total = Counter(
+    "vllm:prompt_tokens_total",
+    "Number of prompt tokens.",
+    labelnames=labelnames,
+    registry=registry
+)
+
+request_success = Counter(
+    "vllm:request_success",
+    "Count of successfully processed requests.",
+    labelnames + ["finished_reason"],
+    registry=registry
+) # finished_reason: length, abort, error
 
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
@@ -136,6 +179,7 @@ class OutputCollector:
 
 
 async def engine_generate_output(body: ChatCompletionRequest, request_id: str, output_collector:OutputCollector, tokenizer, mock_fault: str | None = None):
+    running_requests.labels(body.model, ENGINE).inc()
     output_tokens = 0
     loop = asyncio.get_running_loop()
     start = loop.time()
@@ -143,6 +187,7 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
         next_tick = start + ttft
         created = int(time.time() + ttft)
         prompt_tokens = await asyncio.to_thread(count_prompt_tokens, tokenizer, body.messages)
+        prompt_tokens_total.labels(body.model, ENGINE).inc(prompt_tokens)
         output = RequestOutput(
             request_id=request_id,
             created=created,
@@ -155,6 +200,7 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
         await asyncio.sleep(next_tick - loop.time())
         output_collector.put(output)
         output_tokens += 1
+        generation_tokens.labels(body.model, ENGINE).inc()
 
         if mock_fault and mock_fault == "ENGINE_ERROR":
             await asyncio.sleep(0.02)
@@ -173,10 +219,12 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
             await asyncio.sleep(next_tick - loop.time())
             output_collector.put(output)
             output_tokens += 1
+            generation_tokens.labels(body.model, ENGINE).inc()
     except Exception as ex:
         output_collector.put(ex)
         print(f"Request_id={request_id}, Exception happened in engine: {ex}")
     finally:
+        running_requests.labels(body.model, ENGINE).dec()
         print(f"Request_id={request_id}, Engine quit generating after {loop.time() - start} seconds with {output_tokens} tokens generated.")
 
 async def convert_to_responses(output: RequestOutput, stream_options: StreamOptions, model: str, tokenizer, completion_tokens:int):
@@ -239,6 +287,7 @@ def generate_error_response(output: Exception) -> ChatCompletionErrorResponse:
 
 async def generate_output(body: ChatCompletionRequest, stream_options: StreamOptions, request_id: str, tokenizer, mock_fault: str | None = None):
     output_collector = OutputCollector()
+    request_status = None
     engine_task = asyncio.create_task(engine_generate_output(body, request_id, output_collector, tokenizer, mock_fault))
     try:
         completion_tokens = 0
@@ -246,6 +295,7 @@ async def generate_output(body: ChatCompletionRequest, stream_options: StreamOpt
             output = await output_collector.get()
             if isinstance(output, Exception):
                 error_response = generate_error_response(output)
+                request_status = "error"
                 yield f"data: {error_response.model_dump_json()}\n\n"
                 yield "data: [DONE]\n\n"
                 break
@@ -254,9 +304,14 @@ async def generate_output(body: ChatCompletionRequest, stream_options: StreamOpt
             for r in responses:
                 yield f"data: {r.model_dump_json()}\n\n"
             if output.finished:
+                request_status = output.finish_reason
                 yield "data: [DONE]\n\n"
                 break
     finally:
+        if request_status is None:
+            request_success.labels(body.model, ENGINE, "abort").inc()
+        else:
+            request_success.labels(body.model, ENGINE, request_status).inc()
         engine_task.cancel()
         with CancelScope(shield=True), suppress(asyncio.CancelledError):
             await engine_task
@@ -280,4 +335,11 @@ async def chat_completions(
     return QueueStreamingResponse(
         generate_output(body, body.stream_options, x_request_id, request.app.state.tokenizer, x_mock_fault),
         media_type="text/event-stream"
+    )
+
+@app.get("/metrics")
+async def metrics():
+    return Response(
+        content=generate_latest(registry),
+        headers={"Content-Type": CONTENT_TYPE_LATEST}
     )
