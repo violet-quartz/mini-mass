@@ -36,7 +36,7 @@ MOCK_TTFT_SECONDS=0.2 MOCK_TPOT_SECONDS=0.001 \
   uv run python -m uvicorn mock_engine.mock_engine:app --port 8002
 ```
 
-## 1. 运行测试
+## 2. 运行测试
 
 另开终端，从仓库根目录执行：
 
@@ -56,7 +56,21 @@ uv run python mock_engine/test_client.py engine-error
 - `slow-reader` 请求 50,000 个模拟 token，收到响应头后先暂停读取。`--read-delay` 的单位是秒，默认 15。为增加积压，可用 `MOCK_TPOT_SECONDS=0.001` 重启服务，再跑上面的 51 秒停读用例。恢复读取后，检查相邻内容块的 `usage.completion_tokens` 是否一次增加超过 1。
 - `engine-error` 自动发送 `X-Mock-Fault: ENGINE_ERROR`。引擎异常后，客户端可能以 HTTPX 读取异常退出，可用 `request_id` 对照服务端日志。
 
-## 2. Usage 测试
+## 3. 实验结果
+
+以下结果是在如下环境中运行得到的：
+
+| 项目 | 配置 |
+|---|---|
+| 操作系统 | macOS 13.2.1（22D68），Apple Silicon（arm64） |
+| Python 环境 | Python 3.14.6，使用 uv 0.13.13 管理依赖 |
+| 服务端 | FastAPI 0.166.0、Starlette 1.10.0、Uvicorn 0.56.0 |
+| 客户端 | HTTPX 0.29.0，通过 mock_engine/test_client.py 发起请求 |
+| 网络拓扑 | 客户端和 Mock Engine 在同一台 Mac 上运行，通过 127.0.0.1:8002 建立 HTTP/1.1 SSE 流 |
+| 分词 | Transformers 5.27.1，从本地 tokenizers/Qwen3-8B 加载 tokenizer 和 chat template |
+| 代码 commit | cef43a6e17af4d825cf264bdcceeb4e44793af56 |
+
+### 3.1 Usage 测试
 
 basic single-token:
 ```
@@ -94,7 +108,7 @@ timestamp: 574454585893000, tpot = 407250 ns, content=data: {"id":"continuous-us
 timestamp: 574454585964625, tpot = 71625 ns, content=data: [DONE]
 ```
 
-## 3. 客户端断开测试
+### 3.2 客户端断开测试
 
 客户端：
 ```bash
@@ -113,7 +127,7 @@ INFO:     127.0.0.1:65170 - "POST /v1/chat/completions HTTP/1.1" 200 OK
 Request_id=disconnect-226eb2996ffd46348350ce72c0855484, Engine quit generating after 1.0609999999869615 seconds with 4 tokens generated.
 ```
 
-## 4. 慢客户端测试
+### 3.3 慢客户端测试
 
 慢客户端测试有一个坑：服务端和客户端的内核 TCP 缓冲区会先吸收大量 chunk。每个 chunk 只有约 200 字节，缓冲区能装下几千个，所以只是稍微读慢一点，根本看不到合并发生。
 
@@ -153,7 +167,7 @@ INFO:     127.0.0.1:49153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
 Request_id=slow-reader-0515629d8bdc4156a9c24d12dec9ec6c, Engine quit generating after 50.9989999999525 seconds with 50000 tokens generated.
 ```
 
-## 5. 引擎抛出异常测试
+### 3.4 引擎抛出异常测试
 
 客户端输出：
 ```
