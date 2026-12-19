@@ -69,6 +69,15 @@ class ChatCompletionResponse(BaseModel):
     choices: List[ChatCompletionChoice]
     usage: ChatCompletionUsage | None = None
 
+class ChatCompletionErrorResponse(BaseModel):
+    error: ChatCompletionError
+
+class ChatCompletionError(BaseModel):
+    message: str
+    type: str
+    param: dict = None
+    code: str
+
 class RequestOutput(BaseModel):
     request_id:str
     created: int
@@ -118,13 +127,11 @@ class OutputCollector:
         elif isinstance(self.output, RequestOutput) and isinstance(output, RequestOutput):
             self.output.add(output)
 
-    async def get(self) -> RequestOutput:
+    async def get(self) -> RequestOutput | Exception:
         while (output := self.output) is None:
             await self.ready.wait()
         self.output = None
         self.ready.clear()
-        if isinstance(output, Exception):
-            raise output
         return output
 
 
@@ -150,6 +157,7 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
         output_tokens += 1
 
         if mock_fault and mock_fault == "ENGINE_ERROR":
+            await asyncio.sleep(0.02)
             raise Exception(mock_fault)
 
         for i in range(1, body.max_tokens):
@@ -219,6 +227,15 @@ async def convert_to_responses(output: RequestOutput, stream_options: StreamOpti
             results.append(resp3)
     return len(output.token_ids), results
 
+def generate_error_response(output: Exception) -> ChatCompletionErrorResponse:
+    return ChatCompletionErrorResponse(
+        error=ChatCompletionError(
+            message=str(output) or type(output).__name__,
+            type="server_error",
+            code="engine_error"
+        )
+    )
+
 
 async def generate_output(body: ChatCompletionRequest, stream_options: StreamOptions, request_id: str, tokenizer, mock_fault: str | None = None):
     output_collector = OutputCollector()
@@ -227,6 +244,11 @@ async def generate_output(body: ChatCompletionRequest, stream_options: StreamOpt
         completion_tokens = 0
         while True:
             output = await output_collector.get()
+            if isinstance(output, Exception):
+                error_response = generate_error_response(output)
+                yield f"data: {error_response.model_dump_json()}\n\n"
+                yield "data: [DONE]\n\n"
+                break
             delta_tokens, responses = await convert_to_responses(output, stream_options, body.model, tokenizer, completion_tokens)
             completion_tokens += delta_tokens
             for r in responses:

@@ -157,25 +157,16 @@ Request_id=slow-reader-0515629d8bdc4156a9c24d12dec9ec6c, Engine quit generating 
 
 客户端输出：
 ```
-[engine-error] request_id=engine-error-fd30b62bf8c9484a978550f93db4a3d8
-Traceback (most recent call last):
-  File "/Users/flora/code/mini-mass/.venv/lib/python3.14/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
-    yield
-  File "/Users/flora/code/mini-mass/.venv/lib/python3.14/site-packages/httpx/_transports/default.py", line 271, in __aiter__
-    async for part in self._httpcore_stream:
-        yield part
-...
-File "/Users/flora/code/mini-mass/.venv/lib/python3.14/site-packages/httpx/_transports/default.py", line 118, in map_httpcore_exceptions
-    raise mapped_exc(message) from exc
-httpx.RemoteProtocolError: peer closed connection without sending complete message body (incomplete chunked read)  
+[engine-error] request_id=engine-error-543fc21593db4ac8a85346691f10abad
+timestamp: 582338127116875, ttft = 1034778750 ns, content=data: {"id":"engine-error-543fc21593db4ac8a85346691f10abad","object":"chat.completion.chunk","created":1797662888,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}
+timestamp: 582338127204250, tpot = 87375 ns, content=data: {"id":"engine-error-543fc21593db4ac8a85346691f10abad","object":"chat.completion.chunk","created":1797662888,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}
+timestamp: 582338149339583, tpot = 22135333 ns, content=data: {"error":{"message":"ENGINE_ERROR","type":"server_error","param":null,"code":"engine_error"}}
+timestamp: 582338149392583, tpot = 53000 ns, content=data: [DONE]
 ```
 
 服务器日志：
 ```
-INFO:     127.0.0.1:49403 - "POST /v1/chat/completions HTTP/1.1" 200 OK
-Request_id=engine-error-fd30b62bf8c9484a978550f93db4a3d8, Exception happened in engine: ENGINE_ERROR
-Request_id=engine-error-fd30b62bf8c9484a978550f93db4a3d8, Engine quit generating after 1.0019999999785796 seconds with 1 tokens generated.
-ERROR:    Exception in ASGI application
-Traceback (most recent call last):
-...
+INFO:     127.0.0.1:51637 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+Request_id=engine-error-543fc21593db4ac8a85346691f10abad, Exception happened in engine: ENGINE_ERROR
+Request_id=engine-error-543fc21593db4ac8a85346691f10abad, Engine quit generating after 1.0239999999757856 seconds with 1 tokens generated.
 ```
