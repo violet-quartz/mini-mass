@@ -31,6 +31,10 @@ CASES = {
     "engine-error": { # 同时在 headers 中加入 "X-Mock-Fault" = "ENGINE_ERROR"
         "max_tokens": 20,
         "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+    },
+    "engine-crash": { # 同时在 headers 中加入 "X-Mock-Fault" = "ENGINE_CRASH"
+        "max_tokens": 20,
+        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
     }
 }
 
@@ -52,6 +56,8 @@ async def run_case(client: httpx.AsyncClient, url: str, case: str, read_delay: f
     headers = {"X-Request-ID": request_id}
     if case == "engine-error":
         headers["X-Mock-Fault"] = "ENGINE_ERROR"
+    elif case == "engine-crash":
+        headers["X-Mock-Fault"] = "ENGINE_CRASH"
 
     async with client.stream(
         "POST", url, headers=headers, json=body

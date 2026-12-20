@@ -195,6 +195,7 @@ Request_id=engine-error-543fc21593db4ac8a85346691f10abad, Engine quit generating
 | disconnect | abort 计数加 1，生成 token 计数约加 4，running 回到 0 |
 | engine-error | error 计数加 1，running 回到 0 |
 
+目前 Mock 只支持单一模型，不校验 model 字段。
 
 ### 4.1 continuous-usage
 

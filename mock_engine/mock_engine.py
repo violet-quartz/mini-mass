@@ -35,6 +35,7 @@ registry = CollectorRegistry()
 
 ttft = float(os.getenv("MOCK_TTFT_SECONDS", "1.0"))
 tpot = float(os.getenv("MOCK_TPOT_SECONDS", "0.02"))
+engine_abort_after_disconnect = bool(int(os.getenv("ENGINE_ABORT_AFTER_DISCONNECT", 1)))
 
 MODEL = "Qwen3-8B"
 ENGINE = 0
@@ -179,10 +180,10 @@ class OutputCollector:
 
 
 async def engine_generate_output(body: ChatCompletionRequest, request_id: str, output_collector:OutputCollector, tokenizer, mock_fault: str | None = None):
-    running_requests.labels(body.model, ENGINE).inc()
-    output_tokens = 0
     loop = asyncio.get_running_loop()
     start = loop.time()
+    running_requests.labels(body.model, ENGINE).inc()
+    output_tokens = 0
     try:
         next_tick = start + ttft
         created = int(time.time() + ttft)
@@ -202,7 +203,7 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
         output_tokens += 1
         generation_tokens.labels(body.model, ENGINE).inc()
 
-        if mock_fault and mock_fault == "ENGINE_ERROR":
+        if mock_fault:
             await asyncio.sleep(0.02)
             raise Exception(mock_fault)
 
@@ -221,8 +222,12 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
             output_tokens += 1
             generation_tokens.labels(body.model, ENGINE).inc()
     except Exception as ex:
-        output_collector.put(ex)
-        print(f"Request_id={request_id}, Exception happened in engine: {ex}")
+        message = str(ex)
+        if message == "ENGINE_CRASH":
+            raise ex
+        else:
+            output_collector.put(ex)
+            print(f"Request_id={request_id}, Exception happened in engine: {ex}")
     finally:
         running_requests.labels(body.model, ENGINE).dec()
         print(f"Request_id={request_id}, Engine quit generating after {loop.time() - start} seconds with {output_tokens} tokens generated.")
@@ -310,9 +315,11 @@ async def generate_output(body: ChatCompletionRequest, stream_options: StreamOpt
     finally:
         if request_status is None:
             request_success.labels(body.model, ENGINE, "abort").inc()
+            if engine_abort_after_disconnect:
+                engine_task.cancel()
         else:
             request_success.labels(body.model, ENGINE, request_status).inc()
-        engine_task.cancel()
+            engine_task.cancel()
         with CancelScope(shield=True), suppress(asyncio.CancelledError):
             await engine_task
 
