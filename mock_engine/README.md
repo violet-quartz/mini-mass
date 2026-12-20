@@ -71,7 +71,7 @@ uv run python mock_engine/test_client.py engine-crash
 | 客户端 | HTTPX 0.29.0，通过 mock_engine/test_client.py 发起请求 |
 | 网络拓扑 | 客户端和 Mock Engine 在同一台 Mac 上运行，通过 127.0.0.1:8002 建立 HTTP/1.1 SSE 流 |
 | 分词 | Transformers 5.27.1，从本地 tokenizers/Qwen3-8B 加载 tokenizer 和 chat template |
-| 代码 commit | cef43a6e17af4d825cf264bdcceeb4e44793af56 |
+| 代码 commit | 3dfc202f0a77172dee778ad141c188fd02a3c3c2 |
 
 ### 3.1 Usage 测试
 
@@ -192,22 +192,31 @@ Request_id=engine-error-543fc21593db4ac8a85346691f10abad, Engine quit generating
 
 客户端输出：
 ```
-[engine-crash] request_id=engine-crash-1bfa13884e384f52ae7dc4e9c9edc70e
+[engine-crash] request_id=engine-crash-86c68a460b2d497092c460c9bb6bdbeb
+time_to_error=1064.572 ms error=RemoteProtocolError: peer closed connection without sending complete message body (incomplete chunked read)
 Traceback (most recent call last):
-  File "/Users/flora/code/mini-mass/.venv/lib/python3.14/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
 ...
-    raise mapped_exc(message) from exc
-httpx.ReadTimeout
 ```
 
 服务器日志：
 ```
-INFO:     127.0.0.1:50620 - "POST /v1/chat/completions HTTP/1.1" 200 OK
-Request_id=engine-crash-1bfa13884e384f52ae7dc4e9c9edc70e, Engine quit generating after 1.0230000000447035 seconds with 1 tokens generated.
+INFO:     127.0.0.1:50776 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+Request_id=engine-crash-86c68a460b2d497092c460c9bb6bdbeb, Exception happened in engine: ENGINE_CRASH
+Request_id=engine-crash-86c68a460b2d497092c460c9bb6bdbeb, Engine quit generating after 1.0229999999992287 seconds with 1 tokens generated.
 ERROR:    Exception in ASGI application
-Traceback (most recent call last):
 ...
-Exception: ENGINE_CRASH
+```
+
+### 3.6 慢读后断开
+
+测试断开时 generator(def generate_output) 停在 yield 处时的情况（ QueueStreamingResponse 里调用 aclose()，generator 收到的是 GeneratorExit）：
+
+
+服务器输出：
+```
+INFO:     127.0.0.1:50974 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+Request_id=slow-reader-ebb1533fd69b4fe1b723543fa4453a38, Engine generation cancelled.
+Request_id=slow-reader-ebb1533fd69b4fe1b723543fa4453a38, Engine quit generating after 10.02099999999973 seconds with 9017 tokens generated.
 ```
 
 ## 4. 对 /metrics 进行测试

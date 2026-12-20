@@ -48,7 +48,6 @@ async def run_case(client: httpx.AsyncClient, url: str, case: str, read_delay: f
         **CASES[case],
     }
     print(f"[{case}] request_id={request_id}", flush=True)
-    start = time.monotonic_ns()
     timestamps = []
     contents = []
     chunk_cnt = 0
@@ -59,18 +58,28 @@ async def run_case(client: httpx.AsyncClient, url: str, case: str, read_delay: f
     elif case == "engine-crash":
         headers["X-Mock-Fault"] = "ENGINE_CRASH"
 
-    async with client.stream(
-        "POST", url, headers=headers, json=body
-    ) as response:
-        if case == "slow-reader":
-            await asyncio.sleep(read_delay)
-        async for line in response.aiter_lines():
-            if line: 
-                timestamps.append(time.monotonic_ns())
-                contents.append(line)
-                chunk_cnt += 1
-            if case == "disconnect" and chunk_cnt == 5:
-                break
+    start = time.monotonic_ns()
+    try:
+        async with client.stream(
+            "POST", url, headers=headers, json=body
+        ) as response:
+            if case == "engine-crash":
+                response.raise_for_status()
+            if case == "slow-reader":
+                await asyncio.sleep(read_delay)
+            async for line in response.aiter_lines():
+                if line:
+                    timestamps.append(time.monotonic_ns())
+                    contents.append(line)
+                    chunk_cnt += 1
+                if case == "disconnect" and chunk_cnt == 5:
+                    break
+    except httpx.HTTPError as exc:
+        elapsed_ms = (time.monotonic_ns() - start) / 1_000_000
+        if case == "engine-crash":
+            print(f"time_to_error={elapsed_ms:.3f} ms "
+                  f"error={type(exc).__name__}: {exc}", flush=True)
+        raise
 
     for i, c in enumerate(contents):
         if i == 0:

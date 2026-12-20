@@ -221,14 +221,15 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
             output_collector.put(output)
             output_tokens += 1
             generation_tokens.labels(body.model, ENGINE).inc()
-        return 
+        request_success.labels(body.model, ENGINE, "length").inc()
+    except asyncio.CancelledError:
+        request_success.labels(body.model, ENGINE, "abort").inc()
+        print(f"Request_id={request_id}, Engine generation cancelled.")
+        raise
     except Exception as ex:
-        message = str(ex)
-        if message == "ENGINE_CRASH":
-            raise ex
-        else:
-            output_collector.put(ex)
-            print(f"Request_id={request_id}, Exception happened in engine: {ex}")
+        output_collector.put(ex)
+        request_success.labels(body.model, ENGINE, "error").inc()
+        print(f"Request_id={request_id}, Exception happened in engine: {ex}")
     finally:
         running_requests.labels(body.model, ENGINE).dec()
         print(f"Request_id={request_id}, Engine quit generating after {loop.time() - start} seconds with {output_tokens} tokens generated.")
@@ -293,15 +294,15 @@ def generate_error_response(output: Exception) -> ChatCompletionErrorResponse:
 
 async def generate_output(body: ChatCompletionRequest, stream_options: StreamOptions, request_id: str, tokenizer, mock_fault: str | None = None):
     output_collector = OutputCollector()
-    request_status = None
     engine_task = asyncio.create_task(engine_generate_output(body, request_id, output_collector, tokenizer, mock_fault))
     try:
         completion_tokens = 0
         while True:
             output = await output_collector.get()
             if isinstance(output, Exception):
+                if str(output) == "ENGINE_CRASH":
+                    raise output
                 error_response = generate_error_response(output)
-                request_status = "error"
                 yield f"data: {error_response.model_dump_json()}\n\n"
                 yield "data: [DONE]\n\n"
                 break
@@ -310,21 +311,13 @@ async def generate_output(body: ChatCompletionRequest, stream_options: StreamOpt
             for r in responses:
                 yield f"data: {r.model_dump_json()}\n\n"
             if output.finished:
-                request_status = output.finish_reason
                 yield "data: [DONE]\n\n"
                 break
     finally:
-        if request_status is None:
-            if engine_abort_after_disconnect:
-                request_success.labels(body.model, ENGINE, "abort").inc()
-                engine_task.cancel()  
-        else:
-            request_success.labels(body.model, ENGINE, request_status).inc()
+        if not engine_task.done() and engine_abort_after_disconnect:
             engine_task.cancel()
         with CancelScope(shield=True), suppress(asyncio.CancelledError):
             await engine_task
-            if request_status is None and not engine_abort_after_disconnect:
-                request_success.labels(body.model, ENGINE, "length").inc()
 
 class QueueStreamingResponse(StreamingResponse):
     async def stream_response(self, send):
