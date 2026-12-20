@@ -1,6 +1,6 @@
 # 实验
 
-对 mock_engine 在以下方面进行测试，代码在 /mock_engine/test_client.py
+使用仓库根目录下的 [test_client.py](../test_client.py) 测试 mock_engine 的以下功能。
 
 | 场景 | 预期结果 | 用什么来证明 |
 |---|---|---|
@@ -42,14 +42,14 @@ MOCK_TTFT_SECONDS=0.2 MOCK_TPOT_SECONDS=0.001 \
 另开终端，从仓库根目录执行：
 
 ```bash
-uv run python mock_engine/test_client.py basic
-uv run python mock_engine/test_client.py single-token
-uv run python mock_engine/test_client.py usage
-uv run python mock_engine/test_client.py continuous-usage
-uv run python mock_engine/test_client.py disconnect
-uv run python mock_engine/test_client.py slow-reader --read-delay 51
-uv run python mock_engine/test_client.py engine-error
-uv run python mock_engine/test_client.py engine-crash
+uv run python test_client.py basic
+uv run python test_client.py single-token
+uv run python test_client.py usage
+uv run python test_client.py continuous-usage
+uv run python test_client.py disconnect
+uv run python test_client.py slow-reader --read-delay 51
+uv run python test_client.py engine-error
+uv run python test_client.py engine-crash
 ```
 
 `basic` 测试关闭 usage，`usage` 测试最终统计，`continuous-usage` 测试逐块累计统计。省略用例名或传 `all` 会按顺序运行全部用例。客户端默认连接 `http://127.0.0.1:8002/v1/chat/completions`，可以用 `--url` 覆盖。
@@ -68,10 +68,10 @@ uv run python mock_engine/test_client.py engine-crash
 | 操作系统 | macOS 13.2.1（22D68），Apple Silicon（arm64） |
 | Python 环境 | Python 3.14.6，使用 uv 0.13.13 管理依赖 |
 | 服务端 | FastAPI 0.166.0、Starlette 1.10.0、Uvicorn 0.56.0 |
-| 客户端 | HTTPX 0.29.0，通过 mock_engine/test_client.py 发起请求 |
+| 客户端 | HTTPX 0.29.0，通过 test_client.py 发起请求 |
 | 网络拓扑 | 客户端和 Mock Engine 在同一台 Mac 上运行，通过 127.0.0.1:8002 建立 HTTP/1.1 SSE 流 |
 | 分词 | Transformers 5.27.1，从本地 tokenizers/Qwen3-8B 加载 tokenizer 和 chat template |
-| 代码 commit | 3dfc202f0a77172dee778ad141c188fd02a3c3c2 |
+| 代码 commit | 7435172c5121a7d2c73d81c6565df48f1150baa2 |
 
 ### 3.1 Usage 测试
 
@@ -115,7 +115,7 @@ timestamp: 574454585964625, tpot = 71625 ns, content=data: [DONE]
 
 客户端：
 ```bash
-python test_client.py disconnect      
+uv run python test_client.py disconnect
 [disconnect] request_id=disconnect-226eb2996ffd46348350ce72c0855484
 timestamp: 574554891079208, ttft = 1024453792 ns, content=data: {"id":"disconnect-226eb2996ffd46348350ce72c0855484","object":"chat.completion.chunk","created":1797655045,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}
 timestamp: 574554891140541, tpot = 61333 ns, content=data: {"id":"disconnect-226eb2996ffd46348350ce72c0855484","object":"chat.completion.chunk","created":1797655045,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}
@@ -221,7 +221,7 @@ Request_id=slow-reader-ebb1533fd69b4fe1b723543fa4453a38, Engine quit generating 
 
 ## 4. 对 /metrics 进行测试
 
-用 mock_engine/test_client.py 跑下面三个测试，每跑完一个都执行一次 curl /metrics
+用 test_client.py 跑下面三个测试，每跑完一个都执行一次 curl /metrics
 
 | 测试 | 预期的 /metrics 变化 |
 |---|---|

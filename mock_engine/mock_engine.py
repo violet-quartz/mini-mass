@@ -3,12 +3,11 @@ import os
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Literal, List, Annotated
+from typing import Annotated, List
 
 from anyio import CancelScope
 from fastapi import FastAPI, Header, Request, Response
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_serializer
+from pydantic import BaseModel
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry, 
@@ -17,6 +16,20 @@ from prometheus_client import (
     generate_latest,
     disable_created_metrics
 )
+
+from chat_protocol import (
+    ChatCompletionChoice,
+    ChatCompletionContent,
+    ChatCompletionError,
+    ChatCompletionErrorResponse,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatCompletionUsage,
+    ChatMessage,
+    StreamOptions,
+)
+from streaming_response import QueueStreamingResponse
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -71,56 +84,6 @@ request_success = Counter(
     registry=registry
 ) # finished_reason: length, abort, error
 
-class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
-    content: str
-
-class StreamOptions(BaseModel):
-    include_usage: bool = False
-    continuous_usage_stats: bool = False
-
-
-class ChatCompletionRequest(BaseModel):
-    model: str
-    messages: List[ChatMessage]
-    max_tokens: int = Field(default=1024)
-    stream: Literal[True]
-    stream_options: StreamOptions | None = None
-
-class ChatCompletionContent(BaseModel):
-    role: str | None = None
-    content: str | None = None
-
-class ChatCompletionChoice(BaseModel):
-    index: int
-    delta: ChatCompletionContent
-    finish_reason: str | None = None
-
-    @field_serializer("delta")
-    def serialize_delta(self, delta: ChatCompletionContent) -> dict[str, str]:
-        return delta.model_dump(exclude_none=True)
-
-class ChatCompletionUsage(BaseModel):
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
-
-class ChatCompletionResponse(BaseModel):
-    id: str
-    object: str = "chat.completion.chunk"
-    created: int
-    model: str
-    choices: List[ChatCompletionChoice]
-    usage: ChatCompletionUsage | None = None
-
-class ChatCompletionErrorResponse(BaseModel):
-    error: ChatCompletionError
-
-class ChatCompletionError(BaseModel):
-    message: str
-    type: str
-    param: dict = None
-    code: str
 
 class RequestOutput(BaseModel):
     request_id:str
@@ -318,15 +281,6 @@ async def generate_output(body: ChatCompletionRequest, stream_options: StreamOpt
             engine_task.cancel()
         with CancelScope(shield=True), suppress(asyncio.CancelledError):
             await engine_task
-
-class QueueStreamingResponse(StreamingResponse):
-    async def stream_response(self, send):
-        try:
-            await super().stream_response(send)
-        finally:
-            # A downstream send can fail while the iterator is suspended at yield.
-            with CancelScope(shield=True):
-                await self.body_iterator.aclose()
 
 
 @app.post("/v1/chat/completions")
