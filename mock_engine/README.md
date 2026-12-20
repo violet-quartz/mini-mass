@@ -9,7 +9,8 @@
 | 不开启 include_usage | 流正常结束，不返回 usage 统计 | 客户端收到 [DONE]，且没有包含 usage 统计的 chunk |
 | 收到 5 个 chunk 后客户端断开 | 引擎任务停止生成 | 引擎日志记录最后生成的 token 序号和任务退出时间 |
 | 客户端读得很慢 | 后续 chunk 中出现合并后的多 token delta | 检查客户端输出中的 delta.content，确认单个 chunk 包含多个模拟 token |
-| 引擎任务抛出异常 | 客户端收到错误或连接被关闭，请求不会挂起 | 记录客户端收到的错误或断连，并用超时检测确认请求及时结束 |
+| 引擎任务抛出异常 | 客户端收到错误，请求不会挂起 | 记录客户端收到的错误，并用超时检测确认请求及时结束 |
+| 引擎崩溃 | 客户端连接被关闭，请求不会挂起 | 记录客户端收到的断连，并用超时检测确认请求及时结束 |
 
 
 ## 1. 启动 Mock Engine
@@ -48,6 +49,7 @@ uv run python mock_engine/test_client.py continuous-usage
 uv run python mock_engine/test_client.py disconnect
 uv run python mock_engine/test_client.py slow-reader --read-delay 51
 uv run python mock_engine/test_client.py engine-error
+uv run python mock_engine/test_client.py engine-crash
 ```
 
 `basic` 测试关闭 usage，`usage` 测试最终统计，`continuous-usage` 测试逐块累计统计。省略用例名或传 `all` 会按顺序运行全部用例。客户端默认连接 `http://127.0.0.1:8002/v1/chat/completions`，可以用 `--url` 覆盖。
@@ -55,6 +57,7 @@ uv run python mock_engine/test_client.py engine-error
 - `disconnect` 读到 5 个 SSE 数据块后关闭响应。用客户端打印的 `request_id` 找对应的引擎退出日志。
 - `slow-reader` 请求 50,000 个模拟 token，收到响应头后先暂停读取。`--read-delay` 的单位是秒，默认 15。为增加积压，可用 `MOCK_TPOT_SECONDS=0.001` 重启服务，再跑上面的 51 秒停读用例。恢复读取后，检查相邻内容块的 `usage.completion_tokens` 是否一次增加超过 1。
 - `engine-error` 自动发送 `X-Mock-Fault: ENGINE_ERROR`。引擎异常后，客户端可能以 HTTPX 读取异常退出，可用 `request_id` 对照服务端日志。
+- `engine-crash` 自动发送 `X-Mock-Fault: ENGINE_CRASH`。模拟引擎崩溃的情况。
 
 ## 3. /v1/chat/completions 的实验结果
 
@@ -185,6 +188,28 @@ Request_id=engine-error-543fc21593db4ac8a85346691f10abad, Exception happened in 
 Request_id=engine-error-543fc21593db4ac8a85346691f10abad, Engine quit generating after 1.0239999999757856 seconds with 1 tokens generated.
 ```
 
+### 3.5 引擎崩溃测试
+
+客户端输出：
+```
+[engine-crash] request_id=engine-crash-1bfa13884e384f52ae7dc4e9c9edc70e
+Traceback (most recent call last):
+  File "/Users/flora/code/mini-mass/.venv/lib/python3.14/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
+...
+    raise mapped_exc(message) from exc
+httpx.ReadTimeout
+```
+
+服务器日志：
+```
+INFO:     127.0.0.1:50620 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+Request_id=engine-crash-1bfa13884e384f52ae7dc4e9c9edc70e, Engine quit generating after 1.0230000000447035 seconds with 1 tokens generated.
+ERROR:    Exception in ASGI application
+Traceback (most recent call last):
+...
+Exception: ENGINE_CRASH
+```
+
 ## 4. 对 /metrics 进行测试
 
 用 mock_engine/test_client.py 跑下面三个测试，每跑完一个都执行一次 curl /metrics
@@ -253,3 +278,68 @@ vllm:request_success_total{engine="0",finished_reason="abort",model_name="Qwen3-
 vllm:request_success_total{engine="0",finished_reason="error",model_name="Qwen3-8B"} 1.0
 ```
 符合预期
+
+### 4.4 打开和关闭 ENGINE_ABORT_AFTER_DISCONNECT 后测试 disconnect
+
+在启动 mock engine 时，可以通过设置 ENGINE_ABORT_AFTER_DISCONNECT 为 0 或 1 来设置 disconnect 后取消传播和不取消传播到 engine。
+
+在测试时，先运行 basic case，再运行 disconnet case，下面是两种情况下的 /metrics 结果：
+
+ENGINE_ABORT_AFTER_DISCONNECT=0
+```
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="Qwen3-8B"} 0.0
+# HELP vllm:generation_tokens_total Number of generation tokens processed.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{engine="0",model_name="Qwen3-8B"} 20.0
+# HELP vllm:prompt_tokens_total Number of prompt tokens.
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{engine="0",model_name="Qwen3-8B"} 9.0
+# HELP vllm:request_success_total Count of successfully processed requests.
+# TYPE vllm:request_success_total counter
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Qwen3-8B"} 1.0
+
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="Qwen3-8B"} 0.0
+# HELP vllm:generation_tokens_total Number of generation tokens processed.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{engine="0",model_name="Qwen3-8B"} 40.0
+# HELP vllm:prompt_tokens_total Number of prompt tokens.
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{engine="0",model_name="Qwen3-8B"} 18.0
+# HELP vllm:request_success_total Count of successfully processed requests.
+# TYPE vllm:request_success_total counter
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Qwen3-8B"} 2.0
+```
+
+ENGINE_ABORT_AFTER_DISCONNECT=1
+```
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="Qwen3-8B"} 0.0
+# HELP vllm:generation_tokens_total Number of generation tokens processed.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{engine="0",model_name="Qwen3-8B"} 20.0
+# HELP vllm:prompt_tokens_total Number of prompt tokens.
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{engine="0",model_name="Qwen3-8B"} 9.0
+# HELP vllm:request_success_total Count of successfully processed requests.
+# TYPE vllm:request_success_total counter
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Qwen3-8B"} 1.0
+
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="Qwen3-8B"} 0.0
+# HELP vllm:generation_tokens_total Number of generation tokens processed.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{engine="0",model_name="Qwen3-8B"} 24.0
+# HELP vllm:prompt_tokens_total Number of prompt tokens.
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{engine="0",model_name="Qwen3-8B"} 18.0
+# HELP vllm:request_success_total Count of successfully processed requests.
+# TYPE vllm:request_success_total counter
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Qwen3-8B"} 1.0
+vllm:request_success_total{engine="0",finished_reason="abort",model_name="Qwen3-8B"} 1.0
+```

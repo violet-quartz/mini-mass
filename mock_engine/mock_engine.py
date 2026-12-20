@@ -221,6 +221,7 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
             output_collector.put(output)
             output_tokens += 1
             generation_tokens.labels(body.model, ENGINE).inc()
+        return 
     except Exception as ex:
         message = str(ex)
         if message == "ENGINE_CRASH":
@@ -314,14 +315,16 @@ async def generate_output(body: ChatCompletionRequest, stream_options: StreamOpt
                 break
     finally:
         if request_status is None:
-            request_success.labels(body.model, ENGINE, "abort").inc()
             if engine_abort_after_disconnect:
-                engine_task.cancel()
+                request_success.labels(body.model, ENGINE, "abort").inc()
+                engine_task.cancel()  
         else:
             request_success.labels(body.model, ENGINE, request_status).inc()
             engine_task.cancel()
         with CancelScope(shield=True), suppress(asyncio.CancelledError):
             await engine_task
+            if request_status is None and not engine_abort_after_disconnect:
+                request_success.labels(body.model, ENGINE, "length").inc()
 
 class QueueStreamingResponse(StreamingResponse):
     async def stream_response(self, send):
