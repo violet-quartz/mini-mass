@@ -1,15 +1,17 @@
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import json
 import os
 from pathlib import Path
 from uuid import uuid4
 
+from anyio import CancelScope
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
 
+from chat_protocol import ChatCompletionError, ChatCompletionErrorResponse
 from streaming_response import QueueStreamingResponse
 
 
@@ -53,18 +55,25 @@ FORWARDED_HEADERS = ("X-Request-ID", "X-Mock-Fault")
 class SSEParser:
     def __init__(self):
         self.buffer = bytearray()
+        self.parse_error = 0
 
     def feed(self, chunk):
         self.buffer.extend(chunk)
         while (pos := self.buffer.find(b"\n\n")) != -1:
-            event = bytes(self.buffer[:pos])
-            del self.buffer[:pos + 2]
-            if not event.startswith(b"data:"):
-                continue
-            data = event[5:].strip()
-            if data == b"[DONE]":
-                continue
-            yield json.loads(data)
+            try:
+                event = bytes(self.buffer[:pos])
+                del self.buffer[:pos + 2]
+                if not event.startswith(b"data:"):
+                    continue
+                data = event[5:].strip()
+                if data == b"[DONE]":
+                    continue
+                result = json.loads(data)
+                if not isinstance(result, dict):
+                    raise Exception("data should be a dict.")
+                yield result
+            except Exception:
+                self.parse_error += 1
 
 class UpstreamStreamError(Exception):
     pass
@@ -73,21 +82,24 @@ async def stream_upstream(response: Response, request_id:str):
     parser = SSEParser()
     usage = None
     usage_status = "UNKNOWN"
+    request_status = None
     try:
         async for chunk in response.aiter_bytes():
-            try:
-                for event in parser.feed(chunk):
-                    if "error" in event:
-                        print(f"request_id={request_id} failed with error response")
-                    elif event.get("usage") is not None:
-                        usage = event["usage"]
+            for event in parser.feed(chunk):
+                if "error" in event:
+                    print(f"request_id={request_id} failed with error response")
+                    request_status = "error"
+                elif event.get("usage") is not None:
+                    usage = event["usage"]
+                    if event.get("choices") == []:
+                        usage_status = "FINAL"
+                    else:
                         usage_status = "PARTIAL"
-            except Exception as ex:
-                print(f"request_id={request_id}, error happened in SSEParser: {ex}")
             yield chunk
-        if usage is not None:
-            usage_status = "FINAL"
+        if request_status is None:
+            request_status = "success"
     except httpx.HTTPError as ex:
+        request_status = "upstream_error"
         print(
             f"request_id={request_id}, upstream_error, "
             f"type={type(ex).__name__}, message={ex}"
@@ -96,15 +108,20 @@ async def stream_upstream(response: Response, request_id:str):
             f"Upstream error:{type(ex).__name__}"
         )
     except (asyncio.CancelledError, GeneratorExit) as ex:
+        request_status = "client_disconnect"
         print(f"request_id={request_id}, interrupted={type(ex).__name__}")
         raise
     except Exception as ex:
-        print(f"request_id={request_id}, internel_error={ex!r}")
+        request_status = "internal_error"
+        print(f"request_id={request_id}, internal_error={ex!r}")
         raise
     finally:
-        await response.aclose()
+        with CancelScope(shield=True), suppress(asyncio.CancelledError):
+            await response.aclose()
+        print(f"request_id={request_id}, request_status={request_status}, "
+            f"usage_status={usage_status}, parse_error_cnt={parser.parse_error}")
         if usage is not None:
-            print(f"Token usage of {request_id} is {usage}")
+            print(f"token_usage={usage}")
 
 @app.post("/v1/chat/completions")
 async def proxy(request: Request):
@@ -132,10 +149,25 @@ async def proxy(request: Request):
         return JSONResponse(
             status_code=502,
             content={
-                "message": "Failed to connect to upstream engine",
-                "type": "server_error",
-                "param": None,
-                "code": "upstream_connect_error"
+                "error": {
+                    "message": "Failed to connect to upstream engine",
+                    "type": "server_error",
+                    "param": None,
+                    "code": "upstream_connect_error"
+                    }
+                }
+        )
+    except httpx.PoolTimeout as ex:
+        print(f"request_id={request_id}, upstream_connect_error={ex!r}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": "Gateway is overloaded. Please retry later.",
+                    "type": "server_error",
+                    "param": None,
+                    "code": "service_unavailable"
+                }
             }
         )
     except httpx.ConnectTimeout as ex:
@@ -143,10 +175,12 @@ async def proxy(request: Request):
         return JSONResponse(
             status_code=504,
             content={
-                "message": "Timeout tot connect to upstream engine",
-                "type": "server_error",
-                "param": None,
-                "code": "upstream_connect_error"
+                "error": {
+                    "message": "Timeout to connect to upstream engine",
+                    "type": "server_error",
+                    "param": None,
+                    "code": "upstream_connect_error"
+                }
             }
         )
     except Exception as ex:
