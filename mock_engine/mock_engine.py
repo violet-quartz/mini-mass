@@ -289,6 +289,8 @@ async def chat_completions(
     body: ChatCompletionRequest,
     x_request_id: Annotated[str, Header()],
     x_mock_fault: Annotated[str | None, Header()] = None):
+    # raw_body = await request.body()
+    # print(f"raw_body={raw_body.decode('utf-8')}")
     return QueueStreamingResponse(
         generate_output(body, body.stream_options, x_request_id, request.app.state.tokenizer, x_mock_fault),
         media_type="text/event-stream"

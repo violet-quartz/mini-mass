@@ -56,7 +56,7 @@ class ChatCompletionResponse(BaseModel):
 class ChatCompletionError(BaseModel):
     message: str
     type: str
-    param: dict = None
+    param: dict | None = None
     code: str
 
 

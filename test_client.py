@@ -90,7 +90,9 @@ async def run_case(client: httpx.AsyncClient, url: str, case: str, read_delay: f
 
 async def main(url: str, selected_case: str, read_delay: float):
     cases = CASES if selected_case == "all" else (selected_case,)
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(5.0, read=None)
+    ) as client:
         for case in cases:
             await run_case(client, url, case, read_delay)
 
