@@ -7,34 +7,73 @@ from uuid import uuid4
 import httpx
 
 
-DEFAULT_URL = "http://127.0.0.1:8002/v1/chat/completions"
+MOCK_ENGINE_URL = "http://127.0.0.1:8002/v1/chat/completions"
+GATEWAY_URL = "http://127.0.0.1:8003/v1/chat/completions"
+API_KEY = "sk-6z1tUajXsVssyZauoG9Bh8gf2qf2UdE0NWFFICkwNKg"
 CASES = {
-    "basic": {"max_tokens": 20},
-    "single-token": {"max_tokens": 1},
+    "basic": {
+        "headers": {"Authorization": f"Bearer {API_KEY}"},
+        "body": {"max_tokens": 20},
+    },
+    "single-token": {
+        "headers": {"Authorization": f"Bearer {API_KEY}"},
+        "body": {"max_tokens": 1},
+    },
     "usage": {
-        "max_tokens": 20,
-        "stream_options": {"include_usage": True},
+        "headers": {"Authorization": f"Bearer {API_KEY}"},
+        "body": {
+            "max_tokens": 20,
+            "stream_options": {"include_usage": True},
+        },
     },
     "continuous-usage": {
-        "max_tokens": 20,
-        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        "headers": {"Authorization": f"Bearer {API_KEY}"},
+        "body": {
+            "max_tokens": 20,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        },
     },
     "disconnect": {
-        "max_tokens": 20,
-        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        "headers": {"Authorization": f"Bearer {API_KEY}"},
+        "body": {
+            "max_tokens": 20,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        },
     },
     # 服务端和客户端的内核 TCP 缓冲区会先吸收大量 chunk。每个 chunk 只有约 200 字节，缓冲区能装下几千个，所以只是稍微读慢一点，根本看不到合并发生。
     "slow-reader": { # 同时设置 MOCK_TPOT_SECONDS=0.001， read_delay=51
-        "max_tokens": 50_000,
-        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        "headers": {"Authorization": f"Bearer {API_KEY}"},
+        "body": {
+            "max_tokens": 50_000,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        },
     },
-    "engine-error": { # 同时在 headers 中加入 "X-Mock-Fault" = "ENGINE_ERROR"
-        "max_tokens": 20,
-        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+    "engine-error": {
+        "headers": {
+            "Authorization": f"Bearer {API_KEY}",
+            "X-Mock-Fault": "ENGINE_ERROR",
+        },
+        "body": {
+            "max_tokens": 20,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        },
     },
-    "engine-crash": { # 同时在 headers 中加入 "X-Mock-Fault" = "ENGINE_CRASH"
-        "max_tokens": 20,
-        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+    "engine-crash": {
+        "headers": {
+            "Authorization": f"Bearer {API_KEY}",
+            "X-Mock-Fault": "ENGINE_CRASH",
+        },
+        "body": {
+            "max_tokens": 20,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        },
+    },
+    "missing-api-key": {
+        "body": {"max_tokens": 20},
+    },
+    "invalid-api-key": {
+        "headers": {"Authorization": f"Bearer sk-1234567654321"},
+        "body": {"max_tokens": 20},
     }
 }
 
@@ -45,18 +84,17 @@ async def run_case(client: httpx.AsyncClient, url: str, case: str, read_delay: f
         "model": "Qwen3-8B",
         "messages": [{"role": "user", "content": "你好"}],
         "stream": True,
-        **CASES[case],
+        **CASES[case]["body"],
     }
     print(f"[{case}] request_id={request_id}", flush=True)
     timestamps = []
     contents = []
     chunk_cnt = 0
 
-    headers = {"X-Request-ID": request_id}
-    if case == "engine-error":
-        headers["X-Mock-Fault"] = "ENGINE_ERROR"
-    elif case == "engine-crash":
-        headers["X-Mock-Fault"] = "ENGINE_CRASH"
+    headers = {
+        "X-Request-ID": request_id,
+        **CASES[case].get("headers", {}),
+    }
 
     start = time.monotonic_ns()
     try:
@@ -100,7 +138,7 @@ async def main(url: str, selected_case: str, read_delay: float):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Mock Engine streaming test cases.")
     parser.add_argument("case", nargs="?", choices=("all", *CASES), default="all")
-    parser.add_argument("--url", default=DEFAULT_URL)
+    parser.add_argument("--url", default=GATEWAY_URL)
     parser.add_argument("--read-delay", type=float, default=15, help="Slow-reader delay before reading.")
     args = parser.parse_args()
     if not 0 <= args.read_delay < float("inf"):

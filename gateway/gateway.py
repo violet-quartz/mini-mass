@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 import httpx
 
 from chat_protocol import ChatCompletionError, ChatCompletionErrorResponse
+from gateway.auth import Auth, AuthError, AuthResult, extract_api_key
 from streaming_response import QueueStreamingResponse
 
 
@@ -24,6 +25,9 @@ async def lifespan(app: FastAPI):
     app.state.tokenizer = await asyncio.to_thread(
         AutoTokenizer.from_pretrained, tokenizer_name
     )
+
+    digest_map_path = Path(__file__).resolve().with_name("digest_map.json")
+    app.state.auth = Auth(str(digest_map_path))
 
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(
@@ -125,6 +129,20 @@ async def stream_upstream(response: Response, request_id:str):
 
 @app.post("/v1/chat/completions")
 async def proxy(request: Request):
+    result = request.app.state.auth.authenticate(request)
+    if isinstance(result, AuthError):
+        return JSONResponse(
+            status_code=401,
+            content={
+                "error": {
+                    "message": result.message,
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": result.error_code
+                    }
+                }
+        )
+
     client = request.app.state.http_client
     headers = {
         name: request.headers[name]

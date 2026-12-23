@@ -6,3 +6,5 @@ __pycache__/
 .ruff_cache/
 .DS_Store
 /.vscode/
+/docs/plan.md
+/docs/api_keys.txt

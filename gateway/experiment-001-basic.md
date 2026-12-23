@@ -2,6 +2,15 @@
 
 使用仓库根目录下的 [test_client.py](../test_client.py) 对 Gateway 进行测试。
 
+## 0. 实验环境
+
+| 项目 | 配置 |
+|---|---|
+| 操作系统 | macOS 13.2.1（22D68），Apple Silicon（arm64） |
+| Python 环境 | Python 3.14.6，使用 uv 0.13.13 管理依赖 |
+| 服务端 | FastAPI 0.166.0、Starlette 1.10.0、Uvicorn 0.56.0 |
+| 客户端 | HTTPX 0.29.0，通过 test_client.py 发起请求 |
+| 代码 commit | 08940a9506f8c9b4dca75d13497d3d7716e68711 |
 
 ## 1. 启动 Gateway
 
