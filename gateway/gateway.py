@@ -1,12 +1,12 @@
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 import json
 import os
 from pathlib import Path
 from uuid import uuid4
 
-from anyio import CancelScope
+from anyio import CancelScope, CapacityLimiter, WouldBlock
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
@@ -54,6 +54,25 @@ app = FastAPI(lifespan=lifespan)
 upstream_url = os.getenv("UPSTREAM_URL", "http://127.0.0.1:8002/v1/chat/completions")
 
 FORWARDED_HEADERS = ("X-Request-ID", "X-Mock-Fault")
+
+limiter = CapacityLimiter(500)
+
+class ConcurrencyMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        
+        state = scope.setdefault("state", {})
+
+        with ExitStack() as stack:
+            state["concurrency_stack"] = stack
+            await self.app(scope, receive, send)
+        
+app.add_middleware(ConcurrencyMiddleware)
 
 
 class SSEParser:
@@ -143,6 +162,25 @@ async def proxy(request: Request):
                 }
         )
 
+    borrower = object()
+    try:
+        limiter.acquire_on_behalf_of_nowait(borrower)
+        request.state.concurrency_stack.callback(
+            limiter.release_on_behalf_of, borrower
+        )
+    except WouldBlock:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": "Gateway is overloaded. Please retry later.",
+                    "type": "server_error",
+                    "param": None,
+                    "code": "service_unavailable"
+                }
+            }
+        )
+    
     client = request.app.state.http_client
     headers = {
         name: request.headers[name]
