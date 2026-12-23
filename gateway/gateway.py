@@ -10,6 +10,7 @@ from anyio import CancelScope, CapacityLimiter, WouldBlock
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Gauge, disable_created_metrics, generate_latest
 
 from chat_protocol import ChatCompletionError, ChatCompletionErrorResponse
 from gateway.auth import Auth, AuthError, AuthResult, extract_api_key
@@ -55,7 +56,15 @@ upstream_url = os.getenv("UPSTREAM_URL", "http://127.0.0.1:8002/v1/chat/completi
 
 FORWARDED_HEADERS = ("X-Request-ID", "X-Mock-Fault")
 
-limiter = CapacityLimiter(500)
+registry = CollectorRegistry()
+disable_created_metrics()
+running_requests = Gauge(
+    "gateway:num_requests_running",
+    "Number of requests running",
+    registry=registry
+)
+
+limiter = CapacityLimiter(int(os.getenv("CONCURRENCY_LIMIT", 500)))
 
 class ConcurrencyMiddleware:
     def __init__(self, app):
@@ -152,6 +161,7 @@ async def proxy(request: Request):
     if isinstance(result, AuthError):
         return JSONResponse(
             status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
             content={
                 "error": {
                     "message": result.message,
@@ -162,6 +172,9 @@ async def proxy(request: Request):
                 }
         )
 
+    # ConcurrencyMiddleware 初始化 request.state.concurrency_stack，
+    # 并在整个请求结束（包括流式响应）后统一释放并发名额。
+    # 直接调用 proxy() 的单元测试需要自行初始化并管理该 ExitStack。
     borrower = object()
     try:
         limiter.acquire_on_behalf_of_nowait(borrower)
@@ -256,4 +269,12 @@ async def proxy(request: Request):
     return QueueStreamingResponse(
         stream_upstream(response, request_id),
         media_type="text/event-stream"
+    )
+
+@app.get("/metrics")
+async def metrics():
+    running_requests.set(limiter.borrowed_tokens)
+    return Response(
+        content=generate_latest(registry),
+        headers={"Content-Type": CONTENT_TYPE_LATEST}
     )
