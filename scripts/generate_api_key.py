@@ -15,7 +15,7 @@ def generate_digest(api_key: str) -> str:
 
 
 def main():
-    keys = {f"tenant_{i:02d}": generate_api_key() for i in range(1, 11)}
+    keys = {f"tenant_{i:02d}": generate_api_key() for i in range(1, 4)}
     tenants = {generate_digest(key): tenant for tenant, key in keys.items()}
 
     try:

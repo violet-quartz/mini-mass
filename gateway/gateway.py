@@ -14,21 +14,22 @@ from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Gauge, dis
 
 from chat_protocol import ChatCompletionError, ChatCompletionErrorResponse
 from gateway.auth import Auth, AuthError, AuthResult, extract_api_key
+from gateway.rate_limiting import TenantRateLimiter
 from streaming_response import QueueStreamingResponse
+from tokenizer_utils import count_prompt_tokens, load_tokenizer
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from transformers import AutoTokenizer
-    
-    default_tokenizer = Path(__file__).resolve().parents[1] / "tokenizers" / "Qwen3-8B"
-    tokenizer_name = os.getenv("MOCK_TOKENIZER", str(default_tokenizer))
-    app.state.tokenizer = await asyncio.to_thread(
-        AutoTokenizer.from_pretrained, tokenizer_name
-    )
+    app.state.tokenizer = await load_tokenizer()
 
     digest_map_path = Path(__file__).resolve().with_name("digest_map.json")
     app.state.auth = Auth(str(digest_map_path))
+
+    quota_path = Path(__file__).resolve().with_name("tenant_quotas.json")
+    with quota_path.open("r", encoding="utf-8") as f:
+        quotas = json.load(f)
+    app.state.rate_limiter = TenantRateLimiter(quotas)
 
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(
@@ -110,7 +111,8 @@ class SSEParser:
 class UpstreamStreamError(Exception):
     pass
 
-async def stream_upstream(response: Response, request_id:str):
+async def stream_upstream(response: Response, request_id:str, 
+                          rate_limiter:TenantRateLimiter, tenant_id:str, estimated_tokens:int):
     parser = SSEParser()
     usage = None
     usage_status = "UNKNOWN"
@@ -154,6 +156,9 @@ async def stream_upstream(response: Response, request_id:str):
             f"usage_status={usage_status}, parse_error_cnt={parser.parse_error}")
         if usage is not None:
             print(f"token_usage={usage}")
+            if usage_status == "FINAL":
+                rate_limiter.settlement(tenant_id, excess_tokens=usage.get("total_tokens")-estimated_tokens)
+        
 
 @app.post("/v1/chat/completions")
 async def proxy(request: Request):
@@ -171,6 +176,7 @@ async def proxy(request: Request):
                     }
                 }
         )
+    tenant_id = result.tenant_id
 
     # ConcurrencyMiddleware 初始化 request.state.concurrency_stack，
     # 并在整个请求结束（包括流式响应）后统一释放并发名额。
@@ -193,7 +199,32 @@ async def proxy(request: Request):
                 }
             }
         )
+
     
+    body = await request.body()
+    payload = json.loads(body)
+    prompt_tokens = await asyncio.to_thread(
+        count_prompt_tokens, request.app.state.tokenizer, payload["messages"]
+    )
+    output_tokens = payload.get("max_tokens", 1024)
+    estimated_tokens = prompt_tokens + output_tokens
+    result = request.app.state.rate_limiter.admission(tenant_id, token_cnt=estimated_tokens)
+    if not result:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": {
+                    "message": "Rate limit exceeded.",
+                    "type": "rate_limit_error",
+                    "param": None,
+                    "code": "rate_limit_exceeded"
+                }
+            }
+        )
+    if "max_tokens" not in payload:
+        payload["max_tokens"] = 1024
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
     client = request.app.state.http_client
     headers = {
         name: request.headers[name]
@@ -207,7 +238,7 @@ async def proxy(request: Request):
     upstream_request = client.build_request(
         "POST",
         url=upstream_url,
-        content=await request.body(),
+        content=body,
         headers=headers,
     )
 
@@ -215,6 +246,7 @@ async def proxy(request: Request):
         response = await client.send(upstream_request, stream=True)
     except httpx.ConnectError as ex:
         print(f"request_id={request_id}, upstream_connect_error={ex!r}")
+        request.app.state.rate_limiter.settlement(tenant_id, excess_requests=1, excess_tokens=estimated_tokens)
         return JSONResponse(
             status_code=502,
             content={
@@ -228,6 +260,7 @@ async def proxy(request: Request):
         )
     except httpx.PoolTimeout as ex:
         print(f"request_id={request_id}, upstream_connect_error={ex!r}")
+        request.app.state.rate_limiter.settlement(tenant_id, excess_requests=1, excess_tokens=estimated_tokens)
         return JSONResponse(
             status_code=503,
             content={
@@ -241,6 +274,7 @@ async def proxy(request: Request):
         )
     except httpx.ConnectTimeout as ex:
         print(f"request_id={request_id}, upstream_connect_error={ex!r}")
+        request.app.state.rate_limiter.settlement(tenant_id, excess_requests=1, excess_tokens=estimated_tokens)
         return JSONResponse(
             status_code=504,
             content={
@@ -253,6 +287,7 @@ async def proxy(request: Request):
             }
         )
     except Exception as ex:
+        request.app.state.rate_limiter.settlement(tenant_id, excess_requests=1, excess_tokens=estimated_tokens)
         print(f"request_id={request_id}, exception when sending request")
         raise ex
 
@@ -265,9 +300,11 @@ async def proxy(request: Request):
                 media_type=response.headers.get("content-type")
             )
         finally:
+            request.app.state.rate_limiter.settlement(tenant_id, excess_requests=1, excess_tokens=estimated_tokens)
             await response.aclose()
+            
     return QueueStreamingResponse(
-        stream_upstream(response, request_id),
+        stream_upstream(response, request_id, request.app.state.rate_limiter, tenant_id, estimated_tokens),
         media_type="text/event-stream"
     )
 

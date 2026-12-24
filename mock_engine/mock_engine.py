@@ -2,7 +2,6 @@ import asyncio
 import os
 import time
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
 from typing import Annotated, List
 
 from anyio import CancelScope
@@ -25,21 +24,15 @@ from chat_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatCompletionUsage,
-    ChatMessage,
     StreamOptions,
 )
 from streaming_response import QueueStreamingResponse
+from tokenizer_utils import count_prompt_tokens, load_tokenizer
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from transformers import AutoTokenizer
-
-    default_tokenizer = Path(__file__).resolve().parents[1] / "tokenizers" / "Qwen3-8B"
-    tokenizer_name = os.getenv("MOCK_TOKENIZER", str(default_tokenizer))
-    app.state.tokenizer = await asyncio.to_thread(
-        AutoTokenizer.from_pretrained, tokenizer_name
-    )
+    app.state.tokenizer = await load_tokenizer()
     yield
 
 
@@ -112,16 +105,6 @@ def _generate_usage(stream_options:StreamOptions, prompt_tokens:int, completion_
     return None
 
 
-def count_prompt_tokens(tokenizer, messages: List[ChatMessage]) -> int:
-    token_ids = tokenizer.apply_chat_template(
-        [message.model_dump() for message in messages],
-        tokenize=True,
-        add_generation_prompt=True,
-        return_dict=False,
-    )
-    return len(token_ids)
-
-
 class OutputCollector:
     def __init__(self):
         self.output: RequestOutput | Exception | None = None
@@ -150,7 +133,9 @@ async def engine_generate_output(body: ChatCompletionRequest, request_id: str, o
     try:
         next_tick = start + ttft
         created = int(time.time() + ttft)
-        prompt_tokens = await asyncio.to_thread(count_prompt_tokens, tokenizer, body.messages)
+        prompt_tokens = await asyncio.to_thread(
+            count_prompt_tokens, tokenizer, [message.model_dump() for message in body.messages]
+        )
         prompt_tokens_total.labels(body.model, ENGINE).inc(prompt_tokens)
         output = RequestOutput(
             request_id=request_id,
