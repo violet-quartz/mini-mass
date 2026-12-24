@@ -100,7 +100,21 @@ RPM/TPM 使用独立 Token Bucket + Lazy Refill，速率分别为 RPM/60 和 TPM
 
 同时满足 RPM 和 TPM 的请求才会被接受。
 
-返还前先 refill，再将未用额度加回并限制在 Capacity 内；超出预留时记录异常并补扣，允许负余额债务由 refill 偿还。延迟返还会改变标准 Token Bucket 的 B+rT 上界，可以接受。
+结算方案：先根据当前时间完成 Lazy Refill，再返还额度，并保证余额不超过 Capacity。超出预留时记录异常并补扣，允许负余额债务由 refill 偿还。延迟返还会改变标准 Token Bucket 的 B+rT 上界，可以接受。
+
+T_new = min(B, T_refilled + R - C)
+
+其中 R 为预留量，C 为实际消耗量。
+
+场景	RPM 处理	TPM 处理
+请求被限流拒绝	无	无
+接纳后尚未发送给 vLLM 就取消	无	返还全部预留量
+请求正常完成	无	返还未使用额度
+客户端提前断开，实际消耗已知	无	返还未使用额度
+客户端提前断开，实际消耗未知	无	无
+实际消耗超过预留量	无	补扣差额，记录异常，必要时形成 Debt
+请求跨越时间窗口后完成	无 无，Token Bucket 算法，不存在窗口过期问题
+
 
 ## 7. 其他
 
