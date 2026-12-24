@@ -1,4 +1,4 @@
-# 实验
+# 实验 001 · Gateway 流式转发与异常处理
 
 使用仓库根目录下的 [test_client.py](../test_client.py) 对 Gateway 进行测试。
 
@@ -22,7 +22,7 @@ uv run python -m uvicorn mock_engine.mock_engine:app --port 8002
 uv run python -m uvicorn gateway.gateway:app --port 8003
 ```
 
-## 2. 对 /v1/chat/completions 进行测试
+## 2. 测试 `/v1/chat/completions`
 
 使用 test_client.py 测试以下场景。
 
@@ -36,7 +36,7 @@ uv run python -m uvicorn gateway.gateway:app --port 8003
 | 关闭 Mock Engine | 连接失败，返回 502 |
 | 使用 MOCK_TTFT_SECONDS=6 启动 Mock Engine，跑一下 basic | 输出与直连 Mock 一致，Gateway 日志打印最终 usage |
 
-### 2.1 basic、continuous-usage 测试
+### 2.1 `basic` 与 `continuous-usage` 测试
 
 basic
 
@@ -77,7 +77,7 @@ INFO:     127.0.0.1:57209 - "POST /v1/chat/completions HTTP/1.1" 200 OK
 Token usage of continuous-usage-1b65b682e10e466a94bdb57bbddf1dec is prompt_tokens=9 completion_tokens=20 total_tokens=29
 ```
 
-### 2.2 disconnet 测试
+### 2.2 `disconnect` 测试
 
 客户端输出：
 ```
@@ -219,7 +219,7 @@ request_id=basic-fb956ee7487042e9a401d8849bc46b71, upstream_connect_error=Connec
 INFO:     127.0.0.1:61263 - "POST /v1/chat/completions HTTP/1.1" 502 Bad Gateway
 ```
 
-### 2.7 MOCK_TTFT_SECONDS=6 启动 Mock Engine 
+### 2.7 使用 `MOCK_TTFT_SECONDS=6` 启动 Mock Engine
 
 测试 basic，能够正常输出
 

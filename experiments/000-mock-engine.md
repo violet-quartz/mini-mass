@@ -1,4 +1,4 @@
-# 实验
+# 实验 000 · Mock Engine 流式输出与指标
 
 使用仓库根目录下的 [test_client.py](../test_client.py) 测试 mock_engine 的以下功能。
 
@@ -37,7 +37,7 @@ MOCK_TTFT_SECONDS=0.2 MOCK_TPOT_SECONDS=0.001 \
   uv run python -m uvicorn mock_engine.mock_engine:app --port 8002
 ```
 
-## 2. 对 /v1/chat/completions 进行测试
+## 2. 测试 `/v1/chat/completions`
 
 另开终端，从仓库根目录执行：
 
@@ -59,7 +59,7 @@ uv run python test_client.py engine-crash
 - `engine-error` 自动发送 `X-Mock-Fault: ENGINE_ERROR`。引擎异常后，客户端可能以 HTTPX 读取异常退出，可用 `request_id` 对照服务端日志。
 - `engine-crash` 自动发送 `X-Mock-Fault: ENGINE_CRASH`。模拟引擎崩溃的情况。
 
-## 3. /v1/chat/completions 的实验结果
+## 3. `/v1/chat/completions` 实验结果
 
 以下结果是在如下环境中运行得到的：
 
@@ -219,7 +219,7 @@ Request_id=slow-reader-ebb1533fd69b4fe1b723543fa4453a38, Engine generation cance
 Request_id=slow-reader-ebb1533fd69b4fe1b723543fa4453a38, Engine quit generating after 10.02099999999973 seconds with 9017 tokens generated.
 ```
 
-## 4. 对 /metrics 进行测试
+## 4. 测试 `/metrics`
 
 用 test_client.py 跑下面三个测试，每跑完一个都执行一次 curl /metrics
 

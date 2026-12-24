@@ -1,4 +1,4 @@
-# 实验 002 鉴权与并发限制
+# 实验 002 · Gateway 鉴权与并发限制
 
 给网关增加鉴权和并发限制的功能并测试。
 
@@ -10,7 +10,7 @@
 | Python 环境 | Python 3.14.6，使用 uv 0.13.13 管理依赖 |
 | 服务端 | FastAPI 0.166.0、Starlette 1.10.0、Uvicorn 0.56.0 |
 | 客户端 | HTTPX 0.29.0，通过 test_client.py 发起请求 |
-| 代码 commit | d0ff9c645b12f7a3d58aa7ce61f4cd0312287d21 |
+| 代码 commit | 2e3141947e3e8f21a3a63c659a516bb21dd87b24 |
 
 ## 1. 启动服务
 
@@ -32,7 +32,7 @@ uv run python -m uvicorn gateway.gateway:app --port 8003
 
 使用 [test_client.py](../test_client.py) 测试 `basic`, `missing-api-key` 以及 `invalid-api-key` 用例测试，符合上述预期结果。
 
-## 3. 测试并发限制功能
+## 3. 测试并发限制
 
 | 用例 | 预期结果 |
 |---|---|
@@ -54,4 +54,10 @@ timestamp: 136278308277833, ttft = 1045033875 ns, content=data: {"id":"basic-a82
 ...
 ```
 
-把所有异常用例跑一遍（断开、慢读后断开、引擎出错、引擎出错、引擎崩溃、Mock停掉）后，观测 `/metrics `，发现网关的在途请求数为 0。
+把所有异常用例跑一遍（断开、慢读后断开、引擎出错、引擎崩溃、Mock停掉）后，观测 `/metrics `，发现网关的在途请求数为 0。
+
+metrics 输出
+```
+# HELP gateway:num_requests_running Number of requests running
+# TYPE gateway:num_requests_running gauge
+```
