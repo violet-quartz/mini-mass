@@ -12,6 +12,7 @@ from gateway.rate_limiting import QuotaRejection, TenantRateLimiter
 
 class GatewayRateLimitTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch("gateway.storage.insert_record"))
         self.limits = TenantRateLimiter(
             {"tenant_03": {"rpm": 60, "tpm": 50_000}}, clock=lambda: 1000.0
         )

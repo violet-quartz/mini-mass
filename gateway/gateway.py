@@ -4,6 +4,7 @@ from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import asdict
 import json
 import os
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -78,7 +79,10 @@ running_requests = Gauge(
 
 limiter = CapacityLimiter(int(os.getenv("CONCURRENCY_LIMIT", 500)))
 
-class ConcurrencyMiddleware:
+CLIENT_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+class RequestLifecycleMiddleware:
     def __init__(self, app):
         self.app = app
 
@@ -90,8 +94,10 @@ class ConcurrencyMiddleware:
         
         state = scope.setdefault("state", {})
         headers = Headers(scope=scope)
-        request_id = headers.get("X-Request-ID") or uuid4().hex
-        record = RequestRecord(request_id=request_id)
+        record = RequestRecord(request_id=uuid4().hex)
+        client_ids = headers.getlist("X-Request-ID")
+        if len(client_ids) == 1 and CLIENT_REQUEST_ID.fullmatch(client_ids[0]):
+            record.client_request_id = client_ids[0]
         state["record"] = record
 
         async def wrapped_receive():
@@ -130,17 +136,14 @@ class ConcurrencyMiddleware:
             record.ended_at = now_ms()
             if record.request_status is None:
                 record.request_status = "success"
-            # storage.insert_record is optional until the SQLite writer is implemented.
-            insert_record = getattr(storage, "insert_record", None)
-            if insert_record is not None:
-                try:
-                    with CancelScope(shield=True):
-                        await asyncio.to_thread(insert_record, record)
-                except Exception as ex:
-                    print(f"request_id={request_id}, failed to insert request record: {ex!r}")
+            try:
+                with CancelScope(shield=True):
+                    await asyncio.to_thread(storage.insert_record, record)
+            except Exception as ex:
+                print(f"request_id={record.request_id}, failed to insert request record: {ex!r}")
 
 
-app.add_middleware(ConcurrencyMiddleware)
+app.add_middleware(RequestLifecycleMiddleware)
 
 
 class SSEParser:
@@ -233,6 +236,19 @@ def quota_error_response(rejection: QuotaRejection, record: RequestRecord | None
     )
 
 
+def invalid_request(record: RequestRecord, code: str, message: str, param: str | None = None):
+    record.request_status = "invalid_request"
+    record.error_code = code
+    return JSONResponse(status_code=400, content={"error": {
+        "type": "invalid_request_error", "code": code, "message": message, "param": param,
+    }})
+
+
+def reject_json_constant(value: str):
+    # Python's JSON decoder otherwise accepts NaN and Infinity.
+    raise ValueError(value)
+
+
 @app.post("/v1/chat/completions")
 async def proxy(request: Request):
     record: RequestRecord = request.state.record
@@ -255,7 +271,7 @@ async def proxy(request: Request):
     tenant_id = result.tenantId
     record.tenant_id = tenant_id
 
-    # ConcurrencyMiddleware 初始化 request.state.cleanup_stack，
+    # RequestLifecycleMiddleware 初始化 request.state.cleanup_stack，
     # 并在整个请求结束（包括流式响应）后统一释放并发名额。
     # 直接调用 proxy() 的单元测试需要自行初始化并管理该 ExitStack。
     stack = request.state.cleanup_stack
@@ -282,10 +298,21 @@ async def proxy(request: Request):
 
     
     body = await request.body()
-    payload = json.loads(body)
-    record.model = payload.get("model")
+    try:
+        payload = json.loads(body, parse_constant=reject_json_constant)
+    except (ValueError, RecursionError):
+        return invalid_request(record, "invalid_json", "Request body must be valid JSON.")
+    if not isinstance(payload, dict):
+        return invalid_request(record, "invalid_request_body", "Expected a JSON object.")
+    if isinstance(payload.get("model"), str):
+        record.model = payload["model"]
+    if "messages" not in payload:
+        return invalid_request(record, "missing_messages", "Missing required field: messages.", "messages")
+    messages = payload["messages"]
+    if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+        return invalid_request(record, "invalid_messages", "Expected a non-empty list of messages.", "messages")
     prompt_tokens = await asyncio.to_thread(
-        count_prompt_tokens, request.app.state.tokenizer, payload["messages"]
+        count_prompt_tokens, request.app.state.tokenizer, messages
     )
     output_tokens = payload.get("max_tokens", 1024)
     estimated_tokens = prompt_tokens + output_tokens

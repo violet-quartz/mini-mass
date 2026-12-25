@@ -46,7 +46,11 @@ Usage Store (SQLite) / Metrics / Logs
 | Upstream POST /v1/chat/completions | vLLM 或 Mock Engine 推理接口 |
 | Upstream GET /metrics | Engine 聚合观测与受控对账 |
 
-API Key 到 tenant_id 的映射及配额通过配置提供；不记录明文密钥。内部 request_id 全局唯一，与上游请求 ID 关联（具体传播方式待验证）。
+API Key 到 tenant_id 的映射及配额通过配置提供；不记录明文密钥。
+
+网关为每次请求生成独立的 UUID（`request_id`），通过 `X-Request-ID` 转发到上游并返回给客户端。SQLite 使用 `request_id` 作为主键，同一条记录重复写入时保留第一次写入的内容。
+
+客户端传入的 `X-Request-ID` 单独存为 `client_request_id`，仅用于关联查询，允许重复。仅接受单个符合 `[A-Za-z0-9._:-]{1,128}` 的值，缺失、重复传头或格式不合法时存为 NULL。客户端重试会产生新的网关请求记录。
 
 ## 5. 5 个设计问题
 

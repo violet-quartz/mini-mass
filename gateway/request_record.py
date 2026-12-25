@@ -9,9 +9,9 @@ def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-SettlementStatus = Literal["refund", "reduction", "unchanged", "reserved"]
+SettlementStatus = Literal["refund", "extra_charge", "unchanged", "reserved"]
 RequestStatus = Literal[
-    "success", "auth_failed", "concurrency_limited", "rate_limited",
+    "success", "invalid_request", "auth_failed", "concurrency_limited", "rate_limited",
     "quota_not_configured", "upstream_error", "engine_error",
     "client_disconnect", "cancelled", "ttft_timeout", "inter_token_timeout",
     "total_timeout", "internal_error",
@@ -32,6 +32,7 @@ def token_count(value: object) -> int | None:
 @dataclass(slots=True)
 class RequestRecord:
     request_id: str
+    client_request_id: str | None = None
     tenant_id: str | None = None
     model: str | None = None
     http_status: int | None = None
@@ -86,6 +87,6 @@ class RequestRecord:
         elif delta < 0:
             self.settlement_status = "refund"
         elif delta > 0:
-            self.settlement_status = "reduction"
+            self.settlement_status = "extra_charge"
         else:
             self.settlement_status = "unchanged"

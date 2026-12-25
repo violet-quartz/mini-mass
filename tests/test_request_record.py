@@ -26,7 +26,52 @@ class StorageSchemaTests(unittest.TestCase):
             storage.init_db(path)
             with closing(sqlite3.connect(path)) as conn:
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(request_records)")}
-            self.assertEqual(columns, {"id"} | {f.name for f in fields(RequestRecord)})
+            self.assertEqual(columns, {f.name for f in fields(RequestRecord)})
+
+
+    def test_only_internal_id_is_unique(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gateway.db"
+            storage.init_db(path)
+            record = RequestRecord("one", client_request_id="shared", request_status="success", ended_at=123)
+            storage.insert_record(record, path)
+            storage.insert_record(replace(record, request_status="internal_error"), path)
+            storage.insert_record(replace(record, request_id="two"), path)
+            with closing(sqlite3.connect(path)) as conn:
+                rows = conn.execute("""
+                    SELECT request_id, request_status FROM request_records
+                    WHERE client_request_id = 'shared' ORDER BY request_id
+                """).fetchall()
+            self.assertEqual(rows, [("one", "success"), ("two", "success")])
+
+    def test_migration_preserves_duplicate_legacy_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gateway.db"
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("""
+                    CREATE TABLE request_records (
+                        id INTEGER PRIMARY KEY, request_id TEXT NOT NULL, tenant_id TEXT,
+                        model TEXT, http_status INTEGER, error_code TEXT, request_status TEXT,
+                        usage_status TEXT, prompt_tokens INTEGER, completion_tokens INTEGER,
+                        reserved_tokens INTEGER, settlement_status TEXT, settlement_tokens INTEGER,
+                        start_at INTEGER, first_output_time INTEGER, ended_at INTEGER
+                    )
+                """)
+                conn.executemany("""
+                    INSERT INTO request_records
+                    (request_id, request_status, usage_status, settlement_status, start_at, ended_at)
+                    VALUES ('shared', 'success', 'FINAL', 'reduction', ?, 3)
+                """, [(1,), (2,)])
+            storage.init_db(path)
+            storage.init_db(path)
+            with closing(sqlite3.connect(path)) as conn:
+                rows = conn.execute("""
+                    SELECT request_id, client_request_id, settlement_status, start_at
+                    FROM request_records ORDER BY start_at
+                """).fetchall()
+            self.assertEqual(len({row[0] for row in rows}), 2)
+            self.assertEqual([row[1:] for row in rows],
+                             [("shared", "extra_charge", 1), ("shared", "extra_charge", 2)])
 
 
 class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
@@ -80,7 +125,8 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
         app.state.auth.authenticate.return_value = AuthError("missing_api_key", "Missing key")
         await self.send(headers={"X-Request-ID": "original"})
         record, = self.records
-        self.assertEqual(record.request_id, "original")
+        self.assertEqual(record.client_request_id, "original")
+        self.assertNotEqual(record.request_id, "original")
         self.assertEqual((record.http_status, record.request_status), (401, "auth_failed"))
         self.assertEqual(record.error_code, "missing_api_key")
         self.assertIsNone(record.tenant_id)
@@ -124,9 +170,9 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
             200, content=b'data: {"choices":[],"usage":{"total_tokens":12}}\n\n'
         )
         await asyncio.gather(*(self.send(name, headers={"X-Request-ID": name}) for name in ("a", "b")))
-        self.assertCountEqual([(r.request_id, r.model) for r in self.records], [("a", "a"), ("b", "b")])
+        self.assertCountEqual([(r.client_request_id, r.model) for r in self.records], [("a", "a"), ("b", "b")])
         for record in self.records:
-            self.assertEqual((record.settlement_status, record.settlement_tokens), ("reduction", 2))
+            self.assertEqual((record.settlement_status, record.settlement_tokens), ("extra_charge", 2))
 
     async def test_broken_upstream_preserves_started_status(self):
         class BrokenStream(httpx.AsyncByteStream):
@@ -158,7 +204,7 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
         }
 
         async def receive():
-            return {"type": "http.request", "body": b'{"messages":[],"max_tokens":8}'}
+            return {"type": "http.request", "body": b'{"messages":[{"role":"user","content":"hi"}],"max_tokens":8}'}
 
         await app(scope, receive, send)
 
@@ -209,3 +255,41 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 500)
         self.assertEqual(record.http_status, 500)
         self.assertEqual((record.request_status, record.error_code), ("internal_error", "RuntimeError"))
+
+    async def test_repeated_client_id_is_only_for_correlation(self):
+        self.handler.side_effect = lambda req: httpx.Response(200, content=b'data: [DONE]\n\n')
+        for _ in range(2):
+            response = await self.send(headers={"X-Request-ID": "same"})
+            record = self.records[-1]
+            self.assertEqual(record.client_request_id, "same")
+            self.assertRegex(record.request_id, r"^[a-f0-9]{32}$")
+            self.assertEqual(response.headers["X-Request-ID"], record.request_id)
+            self.assertEqual(self.handler.call_args.args[0].headers["X-Request-ID"], record.request_id)
+        self.assertNotEqual(self.records[0].request_id, self.records[1].request_id)
+
+    async def test_client_id_validation(self):
+        for values, expected in [
+            (["a" * 128], "a" * 128), (["a" * 129], None),
+            (["invalid id"], None), (["a", "b"], None), (["a:b.c_1-2"], "a:b.c_1-2"),
+        ]:
+            with self.subTest(values=values):
+                await self.send(max_tokens=101, headers=[("X-Request-ID", v) for v in values])
+                self.assertEqual(self.records[-1].client_request_id, expected)
+                self.assertEqual(self.records[-1].request_status, "rate_limited")
+
+    async def test_invalid_requests_are_recorded_as_client_errors(self):
+        for body, code in [
+            (b'{', "invalid_json"), (b'\xff', "invalid_json"), (b'NaN', "invalid_json"),
+            (b'[]', "invalid_request_body"), (b'{"model":"test"}', "missing_messages"),
+            (b'{"messages":null}', "invalid_messages"), (b'{"messages":[]}', "invalid_messages"),
+        ]:
+            with self.subTest(body=body):
+                response = await self.client.post("/v1/chat/completions", content=body)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["error"]["code"], code)
+                record = self.records[-1]
+                self.assertEqual((record.http_status, record.request_status), (400, "invalid_request"))
+                self.assertEqual(record.error_code, code)
+                self.assertIsNone(record.reserved_tokens)
+        app.state.tokenizer.apply_chat_template.assert_not_called()
+        self.handler.assert_not_called()
