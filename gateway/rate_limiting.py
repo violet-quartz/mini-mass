@@ -109,18 +109,16 @@ class QuotaReservation:
     upstream_accepted: bool = False
     actual_tokens: int | None = None
     settled: bool = False
+    settlement_tokens: int | None = None
 
     def settlement(self):
         if self.settled:
             return
+        # Negative refunds quota, positive charges extra. None keeps the reservation.
         if not self.upstream_accepted:
-            self.limiter.settlement(
-                excess_requests=0,
-                excess_tokens=-self.estimated_tokens
-            )
+            self.settlement_tokens = -self.estimated_tokens
         elif self.actual_tokens is not None:
-            self.limiter.settlement(
-                excess_requests=0,
-                excess_tokens=self.actual_tokens - self.estimated_tokens
-            )
+            self.settlement_tokens = self.actual_tokens - self.estimated_tokens
+        if self.settlement_tokens is not None:
+            self.limiter.settlement(excess_requests=0, excess_tokens=self.settlement_tokens)
         self.settled = True

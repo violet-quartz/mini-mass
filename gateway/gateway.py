@@ -13,20 +13,25 @@ from fastapi.responses import JSONResponse
 import httpx
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Gauge, disable_created_metrics, generate_latest
 
-from chat_protocol import ChatCompletionError, ChatCompletionErrorResponse
-from gateway.auth import Auth, AuthError, AuthResult, extract_api_key
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import ClientDisconnect
+
+from gateway import storage
+from gateway.auth import Auth, AuthError
 from gateway.rate_limiting import (
     QuotaRejection,
     QuotaReservation,
     TenantQuotaNotConfiguredError,
     TenantRateLimiter,
 )
+from gateway.request_record import RequestRecord, error_code, now_ms
 from streaming_response import QueueStreamingResponse
 from tokenizer_utils import count_prompt_tokens, load_tokenizer
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await asyncio.to_thread(storage.init_db)
     app.state.tokenizer = await load_tokenizer()
 
     digest_map_path = Path(__file__).resolve().with_name("digest_map.json")
@@ -61,7 +66,7 @@ app = FastAPI(lifespan=lifespan)
 
 upstream_url = os.getenv("UPSTREAM_URL", "http://127.0.0.1:8002/v1/chat/completions")
 
-FORWARDED_HEADERS = ("X-Request-ID", "X-Mock-Fault")
+FORWARDED_HEADERS = ("X-Mock-Fault",)
 
 registry = CollectorRegistry()
 disable_created_metrics()
@@ -78,16 +83,63 @@ class ConcurrencyMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"] != "/v1/chat/completions"):
             await self.app(scope, receive, send)
             return
         
         state = scope.setdefault("state", {})
+        headers = Headers(scope=scope)
+        request_id = headers.get("X-Request-ID") or uuid4().hex
+        record = RequestRecord(request_id=request_id)
+        state["record"] = record
 
-        with ExitStack() as stack:
-            state["cleanup_stack"] = stack
-            await self.app(scope, receive, send)
-        
+        async def wrapped_receive():
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                record.fail_if_unset("client_disconnect")
+            return message
+
+        async def wrapped_send(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["X-Request-ID"] = record.request_id
+                record.http_status = message["status"]
+            try:
+                await send(message)
+            except OSError:
+                record.fail_if_unset("client_disconnect")
+                raise
+
+        try:
+            with ExitStack() as stack:
+                state["cleanup_stack"] = stack
+                await self.app(scope, wrapped_receive, wrapped_send)
+        except ClientDisconnect:
+            record.fail_if_unset("client_disconnect")
+            raise
+        except asyncio.CancelledError:
+            record.fail_if_unset("cancelled")
+            raise
+        except Exception as exc:
+            record.fail_if_unset("internal_error", type(exc).__name__)
+            if record.http_status is None:
+                # Starlette's outer ServerErrorMiddleware sends the fallback 500.
+                record.http_status = 500
+            raise
+        finally:
+            record.ended_at = now_ms()
+            if record.request_status is None:
+                record.request_status = "success"
+            # storage.insert_record is optional until the SQLite writer is implemented.
+            insert_record = getattr(storage, "insert_record", None)
+            if insert_record is not None:
+                try:
+                    with CancelScope(shield=True):
+                        await asyncio.to_thread(insert_record, record)
+                except Exception as ex:
+                    print(f"request_id={request_id}, failed to insert request record: {ex!r}")
+
+
 app.add_middleware(ConcurrencyMiddleware)
 
 
@@ -117,53 +169,37 @@ class SSEParser:
 class UpstreamStreamError(Exception):
     pass
 
-async def stream_upstream(response: Response, request_id:str, reservation:QuotaReservation):
+async def stream_upstream(
+    response: httpx.Response, record: RequestRecord, reservation: QuotaReservation
+):
     parser = SSEParser()
-    usage = None
-    usage_status = "UNKNOWN"
-    request_status = None
     try:
         async for chunk in response.aiter_bytes():
             for event in parser.feed(chunk):
-                if "error" in event:
-                    print(f"request_id={request_id} failed with error response")
-                    request_status = "error"
-                elif event.get("usage") is not None:
-                    usage = event["usage"]
-                    if event.get("choices") == []:
-                        usage_status = "FINAL"
-                        reservation.actual_tokens = usage.get("total_tokens")
-                    else:
-                        usage_status = "PARTIAL"
+                record.observe(event, reservation)
             yield chunk
-        if request_status is None:
-            request_status = "success"
+        if record.request_status is None:
+            record.request_status = "success"
     except httpx.HTTPError as ex:
-        request_status = "upstream_error"
-        print(
-            f"request_id={request_id}, upstream_error, "
-            f"type={type(ex).__name__}, message={ex}"
-        )
-        raise UpstreamStreamError(
-            f"Upstream error:{type(ex).__name__}"
-        )
-    except (asyncio.CancelledError, GeneratorExit) as ex:
-        request_status = "client_disconnect"
-        print(f"request_id={request_id}, interrupted={type(ex).__name__}")
+        record.fail_if_unset("upstream_error", type(ex).__name__)
+        raise UpstreamStreamError(f"Upstream error: {type(ex).__name__}") from ex
+    except (asyncio.CancelledError, GeneratorExit):
+        # Closing the generator alone does not establish a downstream disconnect.
+        record.fail_if_unset("cancelled")
         raise
     except Exception as ex:
-        request_status = "internal_error"
-        print(f"request_id={request_id}, internal_error={ex!r}")
+        record.fail_if_unset("internal_error", type(ex).__name__)
         raise
     finally:
         with CancelScope(shield=True), suppress(asyncio.CancelledError):
             await response.aclose()
-        print(f"request_id={request_id}, request_status={request_status}, "
-            f"usage_status={usage_status}, parse_error_cnt={parser.parse_error}")
-        if usage is not None:
-            print(f"token_usage={usage}")
+        print(f"request_id={record.request_id}, request_status={record.request_status}, "
+              f"error_code={record.error_code}, usage_status={record.usage_status}, "
+              f"parse_error_cnt={parser.parse_error}, prompt_tokens={record.prompt_tokens}, "
+              f"completion_tokens={record.completion_tokens}")
 
-def quota_error_response(rejection: QuotaRejection) -> JSONResponse:
+
+def quota_error_response(rejection: QuotaRejection, record: RequestRecord | None = None) -> JSONResponse:
     bucket = rejection.quota_type.upper()
     details = f"Limit {rejection.limit}, remaining {rejection.remaining}, requested {rejection.requested}."
     if rejection.retry_after is None:
@@ -181,6 +217,9 @@ def quota_error_response(rejection: QuotaRejection) -> JSONResponse:
         )
         status, error_type, code = 429, "rate_limit_error", "rate_limit_exceeded"
         headers = {"Retry-After": str(rejection.retry_after)}
+    if record is not None:
+        record.request_status = "rate_limited"
+        record.error_code = code
     return JSONResponse(
         status_code=status,
         headers=headers,
@@ -196,8 +235,11 @@ def quota_error_response(rejection: QuotaRejection) -> JSONResponse:
 
 @app.post("/v1/chat/completions")
 async def proxy(request: Request):
+    record: RequestRecord = request.state.record
     result = request.app.state.auth.authenticate(request)
     if isinstance(result, AuthError):
+        record.request_status = "auth_failed"
+        record.error_code = result.error_code
         return JSONResponse(
             status_code=401,
             headers={"WWW-Authenticate": "Bearer"},
@@ -211,6 +253,7 @@ async def proxy(request: Request):
                 }
         )
     tenant_id = result.tenantId
+    record.tenant_id = tenant_id
 
     # ConcurrencyMiddleware 初始化 request.state.cleanup_stack，
     # 并在整个请求结束（包括流式响应）后统一释放并发名额。
@@ -223,6 +266,8 @@ async def proxy(request: Request):
             limiter.release_on_behalf_of, borrower
         )
     except WouldBlock:
+        record.request_status = "concurrency_limited"
+        record.error_code = "service_unavailable"
         return JSONResponse(
             status_code=503,
             content={
@@ -238,6 +283,7 @@ async def proxy(request: Request):
     
     body = await request.body()
     payload = json.loads(body)
+    record.model = payload.get("model")
     prompt_tokens = await asyncio.to_thread(
         count_prompt_tokens, request.app.state.tokenizer, payload["messages"]
     )
@@ -248,7 +294,9 @@ async def proxy(request: Request):
             tenant_id, token_cnt=estimated_tokens
         )
     except TenantQuotaNotConfiguredError:
-        print(f"Warinig: No quota is configured for {tenant_id}.")
+        record.request_status = "quota_not_configured"
+        record.error_code = "tenant_quota_not_configured"
+        print(f"Warning: No quota is configured for {tenant_id}.")
         return JSONResponse(
             status_code=403,
             content={"error": {
@@ -259,9 +307,10 @@ async def proxy(request: Request):
             }},
         )
     if isinstance(quota_reservation, QuotaRejection):
-        return quota_error_response(quota_reservation)
+        return quota_error_response(quota_reservation, record)
 
-    stack.callback(quota_reservation.settlement)
+    record.reserved_tokens = quota_reservation.estimated_tokens
+    stack.callback(record.settle, quota_reservation)
     if "max_tokens" not in payload:
         payload["max_tokens"] = 1024
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -273,8 +322,7 @@ async def proxy(request: Request):
         if name in request.headers
     }
     headers["Content-Type"] = request.headers.get("Content-Type", "application/json")
-    if "X-Request-ID" not in headers:
-        headers["X-Request-ID"] = uuid4().hex
+    headers["X-Request-ID"] = record.request_id
     request_id = headers["X-Request-ID"]
     upstream_request = client.build_request(
         "POST",
@@ -285,52 +333,28 @@ async def proxy(request: Request):
 
     try:
         response = await client.send(upstream_request, stream=True)
-    except httpx.ConnectError as ex:
-        print(f"request_id={request_id}, upstream_connect_error={ex!r}")
+    except httpx.HTTPError as ex:
+        record.request_status = "upstream_error"
+        if isinstance(ex, httpx.PoolTimeout):
+            status, code, message = 503, "service_unavailable", "Gateway is overloaded. Please retry later."
+        elif isinstance(ex, httpx.TimeoutException):
+            status, code, message = 504, "upstream_timeout", "Upstream request timed out."
+        else:
+            status, code, message = 502, "upstream_connect_error", "Failed to connect to upstream engine"
+        record.error_code = code
+        print(f"request_id={request_id}, upstream_error={ex!r}")
         return JSONResponse(
-            status_code=502,
-            content={
-                "error": {
-                    "message": "Failed to connect to upstream engine",
-                    "type": "server_error",
-                    "param": None,
-                    "code": "upstream_connect_error"
-                    }
-                }
+            status_code=status,
+            content={"error": {"message": message, "type": "server_error", "param": None, "code": code}},
         )
-    except httpx.PoolTimeout as ex:
-        print(f"request_id={request_id}, upstream_connect_error={ex!r}")
-        return JSONResponse(
-            status_code=503,
-            content={
-                "error": {
-                    "message": "Gateway is overloaded. Please retry later.",
-                    "type": "server_error",
-                    "param": None,
-                    "code": "service_unavailable"
-                }
-            }
-        )
-    except httpx.ConnectTimeout as ex:
-        print(f"request_id={request_id}, upstream_connect_error={ex!r}")
-        return JSONResponse(
-            status_code=504,
-            content={
-                "error": {
-                    "message": "Timeout to connect to upstream engine",
-                    "type": "server_error",
-                    "param": None,
-                    "code": "upstream_connect_error"
-                }
-            }
-        )
-    except Exception as ex:
-        print(f"request_id={request_id}, exception when sending request")
-        raise ex
 
     if response.status_code >= 400:
         try:
+            record.request_status = "upstream_error"
+            record.error_code = f"http_{response.status_code}"
             content = await response.aread()
+            with suppress(ValueError):
+                record.error_code = error_code(response.json(), record.error_code)
             return Response(
                 content=content,
                 status_code=response.status_code,
@@ -341,7 +365,7 @@ async def proxy(request: Request):
 
     quota_reservation.upstream_accepted = True
     return QueueStreamingResponse(
-        stream_upstream(response, request_id, quota_reservation),
+        stream_upstream(response, record, quota_reservation),
         media_type="text/event-stream"
     )
 
