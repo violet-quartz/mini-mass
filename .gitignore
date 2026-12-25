@@ -8,3 +8,4 @@ __pycache__/
 /.vscode/
 /docs/plan.md
 /docs/api_keys.txt
+data/
