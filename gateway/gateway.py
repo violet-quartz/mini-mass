@@ -1,6 +1,7 @@
 
 import asyncio
 from contextlib import ExitStack, asynccontextmanager, suppress
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,12 @@ from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Gauge, dis
 
 from chat_protocol import ChatCompletionError, ChatCompletionErrorResponse
 from gateway.auth import Auth, AuthError, AuthResult, extract_api_key
-from gateway.rate_limiting import QuotaReservation, TenantRateLimiter
+from gateway.rate_limiting import (
+    QuotaRejection,
+    QuotaReservation,
+    TenantQuotaNotConfiguredError,
+    TenantRateLimiter,
+)
 from streaming_response import QueueStreamingResponse
 from tokenizer_utils import count_prompt_tokens, load_tokenizer
 
@@ -157,6 +163,37 @@ async def stream_upstream(response: Response, request_id:str, reservation:QuotaR
         if usage is not None:
             print(f"token_usage={usage}")
 
+def quota_error_response(rejection: QuotaRejection) -> JSONResponse:
+    bucket = rejection.quota_type.upper()
+    details = f"Limit {rejection.limit}, remaining {rejection.remaining}, requested {rejection.requested}."
+    if rejection.retry_after is None:
+        message = f"Request exceeds {bucket} capacity. {details}"
+        if rejection.quota_type == "tpm":
+            message += " Shorten the prompt or reduce max_tokens."
+        status, error_type, code = 400, "invalid_request_error", "request_too_large"
+        headers = {}
+    else:
+        if rejection.also_limited_by:
+            bucket += f" and {rejection.also_limited_by.upper()}"
+        message = (
+            f"{bucket} rate limit exceeded. {rejection.quota_type.upper()}: {details} "
+            f"Retry after {rejection.retry_after} seconds."
+        )
+        status, error_type, code = 429, "rate_limit_error", "rate_limit_exceeded"
+        headers = {"Retry-After": str(rejection.retry_after)}
+    return JSONResponse(
+        status_code=status,
+        headers=headers,
+        content={"error": {
+            "message": message,
+            "type": error_type,
+            "param": None,
+            "code": code,
+            **asdict(rejection),
+        }},
+    )
+
+
 @app.post("/v1/chat/completions")
 async def proxy(request: Request):
     result = request.app.state.auth.authenticate(request)
@@ -173,7 +210,7 @@ async def proxy(request: Request):
                     }
                 }
         )
-    tenant_id = result.tenant_id
+    tenant_id = result.tenantId
 
     # ConcurrencyMiddleware 初始化 request.state.cleanup_stack，
     # 并在整个请求结束（包括流式响应）后统一释放并发名额。
@@ -206,25 +243,25 @@ async def proxy(request: Request):
     )
     output_tokens = payload.get("max_tokens", 1024)
     estimated_tokens = prompt_tokens + output_tokens
-    quota_reservation = request.app.state.rate_limiter.admission(
-        tenant_id, token_cnt=estimated_tokens
-    )
-    if quota_reservation is None:
-        return JSONResponse(
-            status_code=429,
-            content={
-                "error": {
-                    "message": "Rate limit exceeded.",
-                    "type": "rate_limit_error",
-                    "param": None,
-                    "code": "rate_limit_exceeded"
-                }
-            }
+    try:
+        quota_reservation = request.app.state.rate_limiter.admission(
+            tenant_id, token_cnt=estimated_tokens
         )
-    
-    stack.callback(
-        quota_reservation.settlement
-    )
+    except TenantQuotaNotConfiguredError:
+        print(f"Warinig: No quota is configured for {tenant_id}.")
+        return JSONResponse(
+            status_code=403,
+            content={"error": {
+                "message": "No quota is configured for this tenant.",
+                "type": "permission_error",
+                "param": None,
+                "code": "tenant_quota_not_configured",
+            }},
+        )
+    if isinstance(quota_reservation, QuotaRejection):
+        return quota_error_response(quota_reservation)
+
+    stack.callback(quota_reservation.settlement)
     if "max_tokens" not in payload:
         payload["max_tokens"] = 1024
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

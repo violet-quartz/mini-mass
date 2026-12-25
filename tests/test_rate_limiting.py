@@ -1,6 +1,11 @@
 import unittest
 
-from gateway.rate_limiting import TenantRateLimiter
+from gateway.rate_limiting import (
+    QuotaRejection,
+    QuotaReservation,
+    TenantQuotaNotConfiguredError,
+    TenantRateLimiter,
+)
 
 
 class TenantRateLimiterTests(unittest.TestCase):
@@ -17,17 +22,17 @@ class TenantRateLimiterTests(unittest.TestCase):
 
     def reserve(self, tokens):
         reservation = self.admit(tokens)
-        self.assertIsNotNone(reservation)
+        self.assertIsInstance(reservation, QuotaReservation)
         return reservation
 
     def assert_balances(self, rpm, tpm):
-        self.assertEqual(self.buckets.rpm_bucket.tokens, rpm)
-        self.assertEqual(self.buckets.tpm_bucket.tokens, tpm)
+        self.assertAlmostEqual(self.buckets.rpm_bucket.tokens, rpm)
+        self.assertAlmostEqual(self.buckets.tpm_bucket.tokens, tpm)
 
     def test_insufficient_tpm_leaves_both_balances_unchanged(self):
         self.reserve(500)
         self.assert_balances(3, 100)
-        self.assertIsNone(self.admit(101))
+        self.assertIsInstance(self.admit(101), QuotaRejection)
         self.assert_balances(3, 100)
 
     def test_refill_after_30_seconds_is_capped_at_capacity(self):
@@ -37,10 +42,10 @@ class TenantRateLimiterTests(unittest.TestCase):
 
         # Oversized requests trigger lazy refill without spending either balance.
         self.now += 30
-        self.assertIsNone(self.admit(601))
+        self.assertIsInstance(self.admit(601), QuotaRejection)
         self.assert_balances(3, 450)
         self.now += 30
-        self.assertIsNone(self.admit(601))
+        self.assertIsInstance(self.admit(601), QuotaRejection)
         self.assert_balances(4, 600)
 
     def test_upstream_not_accepted_refunds_only_tpm(self):
@@ -62,10 +67,10 @@ class TenantRateLimiterTests(unittest.TestCase):
         reservation.actual_tokens = 250
         self.now += 3600
         reservation.settlement()
-        self.assertEqual(self.buckets.tpm_bucket.tokens, 550)
+        self.assertAlmostEqual(self.buckets.tpm_bucket.tokens, 550)
 
         # The next admission must not reuse the idle time to erase the charge.
-        self.assertIsNone(self.admit(551))
+        self.assertIsInstance(self.admit(551), QuotaRejection)
         self.assert_balances(4, 550)
 
     def test_second_settlement_has_no_effect(self):
@@ -77,3 +82,44 @@ class TenantRateLimiterTests(unittest.TestCase):
         self.now += 1
         reservation.settlement()
         self.assert_balances(3, 450)
+
+    def test_exact_capacity_is_allowed(self):
+        self.reserve(600)
+        self.assert_balances(3, 0)
+
+    def test_both_exhausted_wait_for_slower_bucket(self):
+        for _ in range(4):
+            self.reserve(150)
+        for tokens, bucket, delay in [(10, "rpm", 15), (301, "tpm", 31)]:
+            with self.subTest(tokens=tokens):
+                rejection = self.admit(tokens)
+                self.assertEqual(rejection.quota_type, bucket)
+                self.assertEqual(rejection.retry_after, delay)
+                self.assertEqual({bucket, rejection.also_limited_by}, {"rpm", "tpm"})
+                self.assert_balances(0, 0)
+        self.now += 31
+        self.reserve(301)
+
+    def test_only_rpm_exhausted(self):
+        for _ in range(4):
+            self.reserve(10)
+        self.assert_balances(0, 560)
+        rejection = self.admit(10)
+        self.assertIsInstance(rejection, QuotaRejection)
+        self.assertEqual(rejection.quota_type, "rpm")
+        self.assertIsNone(rejection.also_limited_by)
+        self.assertEqual(rejection.retry_after, 15)
+        self.assert_balances(0, 560)
+
+    def test_oversized_request_is_not_retryable_and_spends_nothing(self):
+        self.reserve(100)
+        rejection = self.admit(601)
+        self.assertIsInstance(rejection, QuotaRejection)
+        self.assertEqual(rejection.quota_type, "tpm")
+        self.assertIsNone(rejection.retry_after)
+        self.assert_balances(3, 500)
+
+    def test_unconfigured_tenant_raises_configuration_error(self):
+        with self.assertRaises(TenantQuotaNotConfiguredError):
+            self.limiter.admission("unknown", 10)
+        self.assert_balances(4, 600)
