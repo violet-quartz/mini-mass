@@ -9,8 +9,8 @@
 | 操作系统 | macOS 13.2.1（22D68），Apple Silicon（arm64） |
 | Python 环境 | Python 3.14.6，使用 uv 0.13.13 管理依赖 |
 | 服务端 | FastAPI 0.166.0、Starlette 1.10.0、Uvicorn 0.56.0 |
-| 客户端 | HTTPX 0.29.0，通过 test_client.py 发起请求 |
-| 代码 commit | ee27fc9ca36f49c45a139e38f47c7e9b16cadea3 |
+| 客户端 | HTTPX 0.29.0，通过 test_multi_client.py 发起请求 |
+| 代码 commit | ae9ba3de833869eedc1dd8f23417396fa634c927 |
 
 ## 1. 启动服务
 
@@ -33,7 +33,7 @@ uv run python -m uvicorn gateway.gateway:app --port 8003
 python test_multi_client.py -n 10 -m 3 # 发送 10 个并发请求，让其中 3 个请求中途断开
 ```
 
-数据库中正好有 10 条记录，状态与预期的一致，
+数据库中有 10 条记录，状态与预期的一致，7 条 success，3 条 disconnect
 
 一条中途断开的请求的记录：
 ```
@@ -98,3 +98,28 @@ vllm:request_success_total{engine="0",finished_reason="length",model_name="Qwen3
 
 状态为 FINAL 的请求的 completion_tokens 总和为 140，vllm:generation_tokens_total 为 152， 多出的 12 是为客户端断开的请求
 生成的 token 数量，在这个实验中刚好和断开请求的 completion_tokens 数量相等，但这个相等并不总是成立的。
+
+对于没有设置 `stream_options": {"include_usage": True, "continuous_usage_stats": True}` 的请求，也测试了一下，数据库中的记录为：
+
+```
+{
+  "request_id": "90478f716dc14092b58f9f5441bdb0b0",
+  "client_request_id": "basic-aede016e139c45948e71af14384f3bfb",
+  "tenant_id": "tenant_02",
+  "model": "Qwen3-8B",
+  "http_status": 200,
+  "error_code": null,
+  "request_status": "success",
+  "usage_status": "UNKNOWN",
+  "prompt_tokens": null,
+  "completion_tokens": null,
+  "reserved_tokens": 29,
+  "settlement_status": "reserved",
+  "settlement_tokens": null,
+  "start_at": 1798269860024,
+  "first_output_time": 1798269861169,
+  "ended_at": 1798269861550
+}
+```
+
+由于没有 usage 信息返回，所以 prompt_tokens 和 completion_tokens 为 null 代表未知，TPM 按预留量扣除，不返还，符合当前的设计。

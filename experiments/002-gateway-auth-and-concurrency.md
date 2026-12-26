@@ -9,7 +9,7 @@
 | 操作系统 | macOS 13.2.1（22D68），Apple Silicon（arm64） |
 | Python 环境 | Python 3.14.6，使用 uv 0.13.13 管理依赖 |
 | 服务端 | FastAPI 0.166.0、Starlette 1.10.0、Uvicorn 0.56.0 |
-| 客户端 | HTTPX 0.29.0，通过 test_client.py 发起请求 |
+| 客户端 | HTTPX 0.29.0，通过 test_client.py / test_multi_client.py 发起请求 |
 | 代码 commit | 2e3141947e3e8f21a3a63c659a516bb21dd87b24 |
 
 ## 1. 启动服务
