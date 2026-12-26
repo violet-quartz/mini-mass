@@ -119,6 +119,8 @@ T_new = min(B, T_refilled + R - C)
 实际消耗超过预留量	无	补扣差额，记录异常，必要时形成 Debt
 请求跨越时间窗口后完成	无 无，Token Bucket 算法，不存在窗口过期问题
 
+注意：客户端不带 include_usage 时，记录里的 usage 是 UNKNOWN，TPM 按预留量扣除，不返还。这样设计在这里是为了简化网关的实现，且真实用户大多在请求时会带有 include_usage，但这样的设计可能会导致计费记录不完整，特此告知。
+
 
 ## 7. 其他
 

@@ -106,3 +106,13 @@ def insert_record(record: RequestRecord, path: Path = DB_PATH):
     with closing(sqlite3.connect(path, timeout=5.0)) as conn:
         with conn:
             conn.execute(INSERT_SQL, asdict(record))
+
+
+def get_record(request_id: str, path: Path = DB_PATH) -> RequestRecord | None:
+    """Look up a record by gateway request ID, returning None if absent."""
+    with closing(sqlite3.connect(path, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM request_records WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        return RequestRecord(**dict(row)) if row is not None else None

@@ -29,6 +29,18 @@ class StorageSchemaTests(unittest.TestCase):
             self.assertEqual(columns, {f.name for f in fields(RequestRecord)})
 
 
+    def test_get_record_by_gateway_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gateway.db"
+            storage.init_db(path)
+            record = RequestRecord(
+                "gateway-id", client_request_id="client-id", http_status=200,
+                request_status="success", start_at=100, ended_at=120,
+            )
+            storage.insert_record(record, path)
+            self.assertEqual(storage.get_record("gateway-id", path), record)
+            self.assertIsNone(storage.get_record("client-id", path))
+
     def test_only_internal_id_is_unique(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "gateway.db"
