@@ -1,5 +1,7 @@
 # Mini LLM Gateway — Design Document
 
+详细设计见 [网关请求状态与异常处理](request_status_and_exceptions.md)。
+
 ## 1. 目标
 
 **目标**：实现轻量的 OpenAI-compatible LLM Gateway，支持低延迟 SSE 流式代理、API Key 鉴权、多租户 RPM/TPM 限流、请求取消传播、Token 计量及连接资源管理；

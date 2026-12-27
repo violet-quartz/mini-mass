@@ -124,7 +124,7 @@ class RequestLifecycleMiddleware:
         async def wrapped_receive():
             message = await receive()
             if message["type"] == "http.disconnect":
-                record.fail_if_unset("client_disconnect")
+                record.finish("client_disconnect")
             return message
 
         streaming = False
@@ -142,7 +142,7 @@ class RequestLifecycleMiddleware:
                 if message["type"] == "http.response.body" and not message.get("more_body", False):
                     finished = True
             except OSError:
-                record.fail_if_unset("client_disconnect")
+                record.finish("client_disconnect")
                 raise
 
         try:
@@ -151,11 +151,7 @@ class RequestLifecycleMiddleware:
                 with move_on_after(TIMEOUTS.total) as total:
                     await self.app(scope, wrapped_receive, wrapped_send)
                 if total.cancel_called and not finished and record.request_status != "client_disconnect":
-                    # Only a provisional cancellation can be reclassified by this deadline.
-                    if record.request_status == "cancelled":
-                        record.request_status = record.error_code = "total_timeout"
-                    else:
-                        record.fail_if_unset("total_timeout")
+                    timed_out = record.finish("total_timeout")
                     # Bound the last write even if the downstream connection is stalled.
                     with move_on_after(1):
                         if record.http_status is None:
@@ -164,30 +160,29 @@ class RequestLifecycleMiddleware:
                         elif streaming:
                             # A peer can send [DONE] yet stall before the HTTP terminator.
                             parser = state.get("sse_parser")
-                            terminal = record.request_status != "total_timeout" or (
-                                parser is not None and parser.done
-                            )
+                            send_error = timed_out and not (parser and parser.done)
                             await wrapped_send({
                                 "type": "http.response.body",
-                                "body": b"" if terminal else timeout_event("total_timeout"),
+                                "body": timeout_event("total_timeout") if send_error else b"",
                                 "more_body": False,
                             })
         except ClientDisconnect:
-            record.fail_if_unset("client_disconnect")
+            record.finish("client_disconnect")
             raise
         except asyncio.CancelledError:
-            record.fail_if_unset("cancelled")
+            record.finish("cancelled")
             raise
         except Exception as exc:
-            record.fail_if_unset("internal_error", type(exc).__name__)
+            record.finish("internal_error", type(exc).__name__)
             if record.http_status is None:
                 # Starlette's outer ServerErrorMiddleware sends the fallback 500.
                 record.http_status = 500
             raise
+        else:
+            # Some ASGI task groups consume cancellation without finishing the response.
+            record.finish("success" if finished else "cancelled")
         finally:
             record.ended_at = now_ms()
-            if record.request_status is None:
-                record.request_status = "success"
             parser = state.get("sse_parser")
             print(f"request_id={record.request_id}, request_status={record.request_status}, "
                   f"error_code={record.error_code}, usage_status={record.usage_status}, "
@@ -314,40 +309,28 @@ async def stream_upstream(
                     yield frame
                 if parser.done:
                     # Commit the business result before best-effort transport cleanup.
-                    if record.request_status is None:
-                        record.request_status = "success"
+                    record.finish("success")
                     await drain_upstream(iterator, parser.trailing_bytes, timer.config.drain)
                     return
         if parser.buffer:
             yield bytes(parser.buffer)
-        if record.request_status is None:
-            record.request_status = "success"
     except SSEEventTooLarge:
-        record.fail_if_unset("upstream_error", "sse_event_too_large")
+        report = record.finish("upstream_error", "sse_event_too_large")
         await close_upstream(response)
-        if record.error_code == "sse_event_too_large":
+        if report:
             error = {"error": {
                 "message": f"Upstream SSE event exceeds {parser.max_event_bytes} bytes.",
                 "type": "server_error", "param": None, "code": "sse_event_too_large",
             }}
             yield f"data: {json.dumps(error)}\n\n".encode()
     except StreamTimeoutError as exc:
-        record.fail_if_unset(exc.code)
+        report = record.finish(exc.code)
         await close_upstream(response)
-        if record.request_status == exc.code:
+        if report:
             yield timeout_event(exc.code)
     except httpx.HTTPError as ex:
-        record.fail_if_unset("upstream_error", type(ex).__name__)
+        record.finish("upstream_error", type(ex).__name__)
         raise UpstreamStreamError(f"Upstream error: {type(ex).__name__}") from ex
-    except (asyncio.CancelledError, GeneratorExit):
-        # Closing the generator alone does not establish a downstream disconnect.
-        record.fail_if_unset("cancelled")
-        raise
-    except Exception as ex:
-        record.fail_if_unset("internal_error", type(ex).__name__)
-        raise
-    finally:
-        await close_upstream(response)
 
 
 def quota_error_response(rejection: QuotaRejection, record: RequestRecord | None = None) -> JSONResponse:
@@ -369,8 +352,7 @@ def quota_error_response(rejection: QuotaRejection, record: RequestRecord | None
         status, error_type, code = 429, "rate_limit_error", "rate_limit_exceeded"
         headers = {"Retry-After": str(rejection.retry_after)}
     if record is not None:
-        record.request_status = "rate_limited"
-        record.error_code = code
+        record.finish("rate_limited", code)
     return JSONResponse(
         status_code=status,
         headers=headers,
@@ -385,8 +367,7 @@ def quota_error_response(rejection: QuotaRejection, record: RequestRecord | None
 
 
 def invalid_request(record: RequestRecord, code: str, message: str, param: str | None = None):
-    record.request_status = "invalid_request"
-    record.error_code = code
+    record.finish("invalid_request", code)
     return JSONResponse(status_code=400, content={"error": {
         "type": "invalid_request_error", "code": code, "message": message, "param": param,
     }})
@@ -402,8 +383,7 @@ async def proxy(request: Request):
     record: RequestRecord = request.state.record
     result = request.app.state.auth.authenticate(request)
     if isinstance(result, AuthError):
-        record.request_status = "auth_failed"
-        record.error_code = result.error_code
+        record.finish("auth_failed", result.error_code)
         return JSONResponse(
             status_code=401,
             headers={"WWW-Authenticate": "Bearer"},
@@ -430,8 +410,7 @@ async def proxy(request: Request):
             limiter.release_on_behalf_of, borrower
         )
     except WouldBlock:
-        record.request_status = "concurrency_limited"
-        record.error_code = "service_unavailable"
+        record.finish("concurrency_limited", "service_unavailable")
         return JSONResponse(
             status_code=503,
             content={
@@ -469,8 +448,7 @@ async def proxy(request: Request):
             tenant_id, token_cnt=estimated_tokens
         )
     except TenantQuotaNotConfiguredError:
-        record.request_status = "quota_not_configured"
-        record.error_code = "tenant_quota_not_configured"
+        record.finish("quota_not_configured", "tenant_quota_not_configured")
         print(f"Warning: No quota is configured for {tenant_id}.")
         return JSONResponse(
             status_code=403,
@@ -513,17 +491,16 @@ async def proxy(request: Request):
             # Also cover cancellation before the response generator starts.
             stack.push_async_callback(close_upstream, response)
     except StreamTimeoutError as exc:
-        record.fail_if_unset(exc.code)
+        record.finish(exc.code)
         return JSONResponse(timeout_error(exc.code), status_code=504)
     except httpx.HTTPError as ex:
-        record.request_status = "upstream_error"
         if isinstance(ex, httpx.PoolTimeout):
             status, code, message = 503, "service_unavailable", "Gateway is overloaded. Please retry later."
         elif isinstance(ex, httpx.TimeoutException):
             status, code, message = 504, "upstream_timeout", "Upstream request timed out."
         else:
             status, code, message = 502, "upstream_connect_error", "Failed to connect to upstream engine"
-        record.error_code = code
+        record.finish("upstream_error", code)
         print(f"request_id={request_id}, upstream_error={ex!r}")
         return JSONResponse(
             status_code=status,
@@ -531,19 +508,18 @@ async def proxy(request: Request):
         )
 
     if response.status_code >= 400:
+        code = f"http_{response.status_code}"
         try:
-            record.request_status = "upstream_error"
-            record.error_code = f"http_{response.status_code}"
             content = await response.aread()
             with suppress(ValueError):
-                record.error_code = error_code(response.json(), record.error_code)
-            return Response(
-                content=content,
-                status_code=response.status_code,
-                media_type=response.headers.get("content-type")
-            )
+                code = error_code(response.json(), code)
         finally:
-            await close_upstream(response)
+            record.finish("upstream_error", code)
+        return Response(
+            content=content,
+            status_code=response.status_code,
+            media_type=response.headers.get("content-type"),
+        )
 
     quota_reservation.upstream_accepted = True
     request.state.sse_parser = SSEParser(MAX_SSE_EVENT_BYTES)

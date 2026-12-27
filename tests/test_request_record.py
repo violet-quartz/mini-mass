@@ -220,6 +220,39 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
 
         await app(scope, receive, send)
 
+    async def test_disconnect_before_stream_starts_closes_upstream(self):
+        response = httpx.Response(200, stream=httpx.ByteStream(b"data: [DONE]\n\n"))
+        self.handler.return_value = response
+
+        async def send(message):
+            self.assertEqual(message["type"], "http.response.start")
+            raise OSError("downstream closed")
+
+        with self.assertRaises(ClientDisconnect):
+            await self.send_asgi(send)
+        self.assertTrue(response.is_closed)
+        self.assertFalse(response.is_stream_consumed)
+        record, = self.records
+        self.assertEqual(record.request_status, "client_disconnect")
+
+    async def test_stream_cancellation_closes_upstream(self):
+        class InterruptedStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
+                raise asyncio.CancelledError()
+
+        response = httpx.Response(200, stream=InterruptedStream())
+        self.handler.return_value = response
+
+        async def send(message):
+            pass
+
+        with self.assertRaises(asyncio.CancelledError):
+            await self.send_asgi(send)
+        self.assertTrue(response.is_closed)
+        record, = self.records
+        self.assertEqual((record.request_status, record.error_code), ("cancelled", "cancelled"))
+
     async def test_downstream_disconnect_at_yield(self):
         self.handler.return_value = httpx.Response(
             200, content=b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'

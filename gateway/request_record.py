@@ -60,15 +60,17 @@ class RequestRecord:
     first_output_time: int | None = None
     ended_at: int | None = None
 
-    def fail_if_unset(self, status: RequestStatus, code: str | None = None):
-        if self.request_status is None:
-            self.request_status = status
-            self.error_code = code or status
+    def finish(self, status: RequestStatus, code: str | None = None) -> bool:
+        """Record the first terminal result. Return True only for that transition."""
+        if self.request_status is not None:
+            return False
+        self.request_status = status
+        self.error_code = None if status == "success" else (code or status)
+        return True
 
     def observe(self, event: dict, reservation: QuotaReservation):
         if "error" in event:
-            self.request_status = "engine_error"
-            self.error_code = error_code(event, "engine_error")
+            self.finish("engine_error", error_code(event, "engine_error"))
             return
 
         choices = event.get("choices")
