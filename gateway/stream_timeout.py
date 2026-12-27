@@ -9,7 +9,8 @@ from typing import Literal
 
 from anyio import move_on_after
 
-TimeoutCode = Literal["ttft_timeout", "inter_token_timeout", "total_timeout"]
+StreamTimeoutCode = Literal["ttft_timeout", "inter_token_timeout"]
+TimeoutCode = StreamTimeoutCode | Literal["total_timeout"]
 
 
 def seconds(name: str, default: float) -> float:
@@ -21,6 +22,8 @@ def seconds(name: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class TimeoutConfig:
+    """Gateway-wide deadlines in seconds, including request and drain limits."""
+
     ttft: float
     inter_token: float
     total: float
@@ -50,21 +53,23 @@ def timeout_event(code: TimeoutCode) -> bytes:
 
 
 class StreamTimeoutError(TimeoutError):
-    def __init__(self, code: TimeoutCode):
+    def __init__(self, code: StreamTimeoutCode):
         super().__init__(code)
         self.code = code
 
 
 class StreamTimeout:
-    def __init__(self, config: TimeoutConfig, clock: Callable[[], float] = time.monotonic):
-        self.config = config
+    def __init__(
+        self, *, ttft: float, inter_token: float, clock: Callable[[], float] = time.monotonic
+    ):
+        self.inter_token = inter_token
         self.clock = clock
-        self.code: TimeoutCode = "ttft_timeout"
-        self.deadline = clock() + config.ttft
+        self.code: StreamTimeoutCode = "ttft_timeout"
+        self.deadline = clock() + ttft
 
     def on_output(self):
         self.code = "inter_token_timeout"
-        self.deadline = self.clock() + self.config.inter_token
+        self.deadline = self.clock() + self.inter_token
 
     @contextmanager
     def reading(self):

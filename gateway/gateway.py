@@ -310,7 +310,7 @@ async def stream_upstream(
                 if parser.done:
                     # Commit the business result before best-effort transport cleanup.
                     record.finish("success")
-                    await drain_upstream(iterator, parser.trailing_bytes, timer.config.drain)
+                    await drain_upstream(iterator, parser.trailing_bytes, TIMEOUTS.drain)
                     return
         if parser.buffer:
             yield bytes(parser.buffer)
@@ -484,7 +484,7 @@ async def proxy(request: Request):
         headers=headers,
     )
 
-    timer = StreamTimeout(TIMEOUTS)
+    timer = StreamTimeout(ttft=TIMEOUTS.ttft, inter_token=TIMEOUTS.inter_token)
     try:
         with timer.reading():
             response = await client.send(upstream_request, stream=True)

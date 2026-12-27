@@ -19,7 +19,7 @@ DONE = b'data: [DONE]\n\n'
 class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_deadlines_and_downstream_pause(self):
         now = 0
-        timer = StreamTimeout(TimeoutConfig(10, 3, 60), clock=lambda: now)
+        timer = StreamTimeout(ttft=10, inter_token=3, clock=lambda: now)
         now += 9
         with timer.reading():
             pass

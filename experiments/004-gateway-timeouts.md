@@ -12,7 +12,17 @@
 
 配置使用正数秒，支持小数，修改后重启 Gateway。连接池、建连和写入仍受 HTTPX 各自的超时约束。
 
-## 2. 本地验证
+响应头发送之前超时返回 HTTP 504 和 JSON 错误。已经开始 SSE 时保持 HTTP 200，关闭上游响应，发送带对应 `error.code` 的 SSE 错误，正常结束 HTTP 响应，不补发 `[DONE]`。如果下游阻塞，总超时后最多再尝试发送 1 秒，无法保证客户端收到错误事件。
+
+## 2. 自动化验证
+
+```bash
+uv run python -m unittest discover -s tests -p test_gateway_timeout.py -v
+```
+
+使用模拟上游和进程内 ASGI 调用，覆盖响应头前后的超时、半条 SSE、慢读、配额结算和资源释放。
+
+## 3. 本地验证
 
 使用已配置鉴权和配额的 Gateway，在仓库根目录启动服务。确保测试客户端的 API Key 有效。
 
@@ -37,17 +47,175 @@ MOCK_TTFT_SECONDS=3 MOCK_TPOT_SECONDS=0.02 \
 | 0.2 | 2 | inter_token_timeout | 首次输出后收到超时错误 |
 | 0.2 | 0.4 | total_timeout | 持续输出，约 5 秒时收到超时错误 |
 
-响应头发送之前超时返回 HTTP 504 和 JSON 错误。已经开始 SSE 时保持 HTTP 200，关闭上游响应，发送带对应 `error.code` 的 SSE 错误，正常结束 HTTP 响应，不补发 `[DONE]`。如果下游阻塞，总超时后最多再尝试发送 1 秒，无法保证客户端收到错误事件。
+### 3.1 MOCK_TTFT_SECONDS=0.2, MOCK_TPOT_SECONDS=0.02
 
-用 Gateway 日志中的网关 ID 执行 `uv run python scripts/get_record.py <request_id>`，核对状态、用量和结算。已接受但没有最终用量的请求保留预扣。查看 8003 的 `/metrics` 确认并发名额归还，默认启用断连取消时查看 8002 的 `/metrics` 确认未完成的推理已停止。
+正常结束，符合预期。
 
-## 3. 自动化验证
+存储的 request status：
 
-```bash
-uv run python -m unittest discover -s tests -p test_gateway_timeout.py -v
+```
+{
+  "request_id": "4a583dc6a666459380d1d15d987fbc13",
+  "client_request_id": "continuous-usage-484756aad5fd415f9464afd8a82548a8",
+  "tenant_id": "tenant_02",
+  "model": "Qwen3-8B",
+  "http_status": 200,
+  "error_code": null,
+  "request_status": "success",
+  "usage_status": "FINAL",
+  "prompt_tokens": 9,
+  "completion_tokens": 20,
+  "reserved_tokens": 29,
+  "settlement_status": "unchanged",
+  "settlement_tokens": 0,
+  "start_at": 1798357343065,
+  "first_output_time": 1798357343308,
+  "ended_at": 1798357343688
+}
 ```
 
-使用模拟上游和进程内 ASGI 调用，覆盖响应头前后的超时、半条 SSE、慢读、配额结算和资源释放。
+### 3.2 MOCK_TTFT_SECONDS=3, MOCK_TPOT_SECONDS=0.02
+
+无有效输出，收到超时错误。
+
+客户端输出：
+```
+[continuous-usage] client_request_id=continuous-usage-c771bc20e3b14b4c9a08d1110a01bd2e
+[continuous-usage] request_id=7a70e3fd1baa440db03e607f710201f4
+timestamp: 341095395403000, ttft = 2022517625 ns, content=data: {"error": {"type": "server_error", "code": "ttft_timeout", "param": null, "message": "Timed out waiting for the first output token."}}
+```
+
+Gateway 日志：
+```
+INFO:     127.0.0.1:62344 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+request_id=7a70e3fd1baa440db03e607f710201f4, request_status=ttft_timeout, error_code=ttft_timeout, usage_status=UNKNOWN, parse_error_cnt=0, prompt_tokens=None, completion_tokens=None
+```
+
+存储的 request status:
+```
+{
+  "request_id": "7a70e3fd1baa440db03e607f710201f4",
+  "client_request_id": "continuous-usage-c771bc20e3b14b4c9a08d1110a01bd2e",
+  "tenant_id": "tenant_02",
+  "model": "Qwen3-8B",
+  "http_status": 200,
+  "error_code": "ttft_timeout",
+  "request_status": "ttft_timeout",
+  "usage_status": "UNKNOWN",
+  "prompt_tokens": null,
+  "completion_tokens": null,
+  "reserved_tokens": 29,
+  "settlement_status": "reserved",
+  "settlement_tokens": null,
+  "start_at": 1798357670165,
+  "first_output_time": null,
+  "ended_at": 1798357672170
+}
+```
+
+/metrics:
+```
+gateway:num_requests_running 0.0
+vllm:request_success_total{engine="0",finished_reason="abort",model_name="Qwen3-8B"} 1.0
+```
+
+### 3.3 MOCK_TTFT_SECONDS=0.2, MOCK_TPOT_SECONDS=2
+
+首次输出后，收到超时错误。
+
+客户端输出：
+```
+[continuous-usage] client_request_id=continuous-usage-bacd79100a8649398106e858b146ae93
+[continuous-usage] request_id=3b116335c6ca4928b6e078f023878699
+timestamp: 341563890448666, ttft = 264279333 ns, content=data: {"id":"3b116335c6ca4928b6e078f023878699","object":"chat.completion.chunk","created":1798358140,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}
+timestamp: 341563890567500, tpot = 118834 ns, content=data: {"id":"3b116335c6ca4928b6e078f023878699","object":"chat.completion.chunk","created":1798358140,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}
+timestamp: 341564893657791, tpot = 1003090291 ns, content=data: {"error": {"type": "server_error", "code": "inter_token_timeout", "param": null, "message": "Timed out waiting for the next output token."}}
+```
+
+Gateway 日志：
+```
+INFO:     127.0.0.1:62472 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+request_id=3b116335c6ca4928b6e078f023878699, request_status=inter_token_timeout, error_code=inter_token_timeout, usage_status=PARTIAL, parse_error_cnt=0, prompt_tokens=9, completion_tokens=1
+```
+
+存储的 request status：
+```
+{
+  "request_id": "3b116335c6ca4928b6e078f023878699",
+  "client_request_id": "continuous-usage-bacd79100a8649398106e858b146ae93",
+  "tenant_id": "tenant_02",
+  "model": "Qwen3-8B",
+  "http_status": 200,
+  "error_code": "inter_token_timeout",
+  "request_status": "inter_token_timeout",
+  "usage_status": "PARTIAL",
+  "prompt_tokens": 9,
+  "completion_tokens": 1,
+  "reserved_tokens": 29,
+  "settlement_status": "reserved",
+  "settlement_tokens": null,
+  "start_at": 1798358140433,
+  "first_output_time": 1798358140662,
+  "ended_at": 1798358141666
+}
+```
+
+/metrics:
+```
+gateway:num_requests_running 0.0
+vllm:request_success_total{engine="0",finished_reason="abort",model_name="Qwen3-8B"} 1.0
+```
+
+### 3.4 MOCK_TTFT_SECONDS=0.2, MOCK_TPOT_SECONDS=0.4
+
+持续输出，约 5 秒时收到超时错误。
+
+客户端输出：
+```
+[continuous-usage] client_request_id=continuous-usage-48f74e1b4c2640119fe4a3ccaba8115a
+[continuous-usage] request_id=b02a73a23474476fb52c693ac40a0f9e
+timestamp: 342201808238583, ttft = 230528042 ns, content=data: {"id":"b02a73a23474476fb52c693ac40a0f9e","object":"chat.completion.chunk","created":1798358778,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}
+timestamp: 342201808359208, tpot = 120625 ns, content=data: {"id":"b02a73a23474476fb52c693ac40a0f9e","object":"chat.completion.chunk","created":1798358778,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}
+timestamp: 342202208618791, tpot = 400259583 ns, content=data: {"id":"b02a73a23474476fb52c693ac40a0f9e","object":"chat.completion.chunk","created":1798358778,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}
+...
+timestamp: 342205808728708, tpot = 400005875 ns, content=data: {"id":"b02a73a23474476fb52c693ac40a0f9e","object":"chat.completion.chunk","created":1798358778,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":11,"total_tokens":20}}
+timestamp: 342206207674458, tpot = 398945750 ns, content=data: {"id":"b02a73a23474476fb52c693ac40a0f9e","object":"chat.completion.chunk","created":1798358778,"model":"Qwen3-8B","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":null}],"usage":{"prompt_tokens":9,"completion_tokens":12,"total_tokens":21}}
+timestamp: 342206602929250, tpot = 395254792 ns, content=data: {"error": {"type": "server_error", "code": "total_timeout", "param": null, "message": "Request exceeded the total time limit."}}
+```
+
+Gateway 日志：
+```
+INFO:     127.0.0.1:62618 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+request_id=b02a73a23474476fb52c693ac40a0f9e, request_status=total_timeout, error_code=total_timeout, usage_status=PARTIAL, parse_error_cnt=0, prompt_tokens=9, completion_tokens=12
+```
+
+存储的 request status：
+```
+{
+  "request_id": "b02a73a23474476fb52c693ac40a0f9e",
+  "client_request_id": "continuous-usage-48f74e1b4c2640119fe4a3ccaba8115a",
+  "tenant_id": "tenant_02",
+  "model": "Qwen3-8B",
+  "http_status": 200,
+  "error_code": "total_timeout",
+  "request_status": "total_timeout",
+  "usage_status": "PARTIAL",
+  "prompt_tokens": 9,
+  "completion_tokens": 12,
+  "reserved_tokens": 29,
+  "settlement_status": "reserved",
+  "settlement_tokens": null,
+  "start_at": 1798358778366,
+  "first_output_time": 1798358778577,
+  "ended_at": 1798358783371
+}
+```
+
+/metrics:
+```
+gateway:num_requests_running 0.0
+vllm:request_success_total{engine="0",finished_reason="abort",model_name="Qwen3-8B"} 1.0
+```
 
 ## 4. SSE 事件与排空上限
 
@@ -59,4 +227,4 @@ uv run python -m unittest discover -s tests -p test_gateway_timeout.py -v
 
 排空依然服从总超时。已交付 `[DONE]` 后，排空超时或连接异常不追加错误事件，保留引擎结果与结算。字节预算按 HTTPX 返回的数据块检查，最后一块可能跨过阈值。
 
-运行 `uv run python -m unittest discover -s tests -p test_sse_parser.py -v` 检查分隔符拆分、批量事件和缓冲上限。第 3 节的测试同时覆盖排空期限、字节预算与上游异常。
+运行 `uv run python -m unittest discover -s tests -p test_sse_parser.py -v` 检查分隔符拆分、批量事件和缓冲上限。第 2 节的测试同时覆盖排空期限、字节预算与上游异常。

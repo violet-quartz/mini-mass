@@ -79,28 +79,29 @@ CASES = {
 
 
 async def run_case(client: httpx.AsyncClient, url: str, case: str, read_delay: float):
-    request_id = f"{case}-{uuid4().hex}"
     body = {
         "model": "Qwen3-8B",
         "messages": [{"role": "user", "content": "你好"}],
         "stream": True,
         **CASES[case]["body"],
     }
-    print(f"[{case}] request_id={request_id}", flush=True)
     timestamps = []
     contents = []
     chunk_cnt = 0
 
     headers = {
-        "X-Request-ID": request_id,
+        "X-Request-ID": f"{case}-{uuid4().hex}",
         **CASES[case].get("headers", {}),
     }
+    print(f"[{case}] client_request_id={headers['X-Request-ID']}", flush=True)
 
     start = time.monotonic_ns()
     try:
         async with client.stream(
             "POST", url, headers=headers, json=body
         ) as response:
+            request_id = response.headers.get("X-Request-ID", "-")
+            print(f"[{case}] request_id={request_id}", flush=True)
             if case == "engine-crash":
                 response.raise_for_status()
             if case == "slow-reader":
