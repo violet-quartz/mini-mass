@@ -1,6 +1,6 @@
 
 import asyncio
-from contextlib import ExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict
 import json
 import os
@@ -8,11 +8,11 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
-from anyio import CancelScope, CapacityLimiter, WouldBlock
+from anyio import CancelScope, CapacityLimiter, WouldBlock, move_on_after
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 import httpx
-from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Gauge, disable_created_metrics, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, disable_created_metrics, generate_latest
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import ClientDisconnect
@@ -25,9 +25,19 @@ from gateway.rate_limiting import (
     TenantQuotaNotConfiguredError,
     TenantRateLimiter,
 )
-from gateway.request_record import RequestRecord, error_code, now_ms
+from gateway.request_record import RequestRecord, error_code, has_output, now_ms
+from gateway.stream_timeout import (
+    StreamTimeout, StreamTimeoutError, TimeoutConfig, timeout_error, timeout_event,
+)
 from streaming_response import QueueStreamingResponse
 from tokenizer_utils import count_prompt_tokens, load_tokenizer
+
+
+TIMEOUTS = TimeoutConfig.from_env()
+MAX_SSE_EVENT_BYTES = int(os.getenv("MAX_SSE_EVENT_BYTES", 256 * 1024))
+MAX_DRAIN_BYTES = int(os.getenv("MAX_DRAIN_BYTES", 64 * 1024))
+if MAX_SSE_EVENT_BYTES <= 0 or MAX_DRAIN_BYTES <= 0:
+    raise ValueError("MAX_SSE_EVENT_BYTES and MAX_DRAIN_BYTES must be positive")
 
 
 @asynccontextmanager
@@ -46,7 +56,7 @@ async def lifespan(app: FastAPI):
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(
             connect=3.0,
-            read=60.0,
+            read=max(60.0, TIMEOUTS.total + 1),
             write=10.0,
             pool=5.0
         ),
@@ -71,6 +81,11 @@ FORWARDED_HEADERS = ("X-Mock-Fault",)
 
 registry = CollectorRegistry()
 disable_created_metrics()
+drain_timeouts = Counter(
+    "gateway:upstream_drain_timeout_total",
+    "Upstream HTTP responses that timed out draining after [DONE].",
+    registry=registry,
+)
 running_requests = Gauge(
     "gateway:num_requests_running",
     "Number of requests running",
@@ -80,6 +95,12 @@ running_requests = Gauge(
 limiter = CapacityLimiter(int(os.getenv("CONCURRENCY_LIMIT", 500)))
 
 CLIENT_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+async def close_upstream(response: httpx.Response):
+    if not response.is_closed:
+        with CancelScope(shield=True), suppress(asyncio.CancelledError):
+            await response.aclose()
 
 
 class RequestLifecycleMiddleware:
@@ -106,20 +127,51 @@ class RequestLifecycleMiddleware:
                 record.fail_if_unset("client_disconnect")
             return message
 
+        streaming = False
+        finished = False
+
         async def wrapped_send(message):
+            nonlocal streaming, finished
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["X-Request-ID"] = record.request_id
+                outgoing = MutableHeaders(scope=message)
+                outgoing["X-Request-ID"] = record.request_id
+                streaming = outgoing.get("content-type", "").startswith("text/event-stream")
                 record.http_status = message["status"]
             try:
                 await send(message)
+                if message["type"] == "http.response.body" and not message.get("more_body", False):
+                    finished = True
             except OSError:
                 record.fail_if_unset("client_disconnect")
                 raise
 
         try:
-            with ExitStack() as stack:
+            async with AsyncExitStack() as stack:
                 state["cleanup_stack"] = stack
-                await self.app(scope, wrapped_receive, wrapped_send)
+                with move_on_after(TIMEOUTS.total) as total:
+                    await self.app(scope, wrapped_receive, wrapped_send)
+                if total.cancel_called and not finished and record.request_status != "client_disconnect":
+                    # Only a provisional cancellation can be reclassified by this deadline.
+                    if record.request_status == "cancelled":
+                        record.request_status = record.error_code = "total_timeout"
+                    else:
+                        record.fail_if_unset("total_timeout")
+                    # Bound the last write even if the downstream connection is stalled.
+                    with move_on_after(1):
+                        if record.http_status is None:
+                            error = JSONResponse(timeout_error("total_timeout"), status_code=504)
+                            await error(scope, wrapped_receive, wrapped_send)
+                        elif streaming:
+                            # A peer can send [DONE] yet stall before the HTTP terminator.
+                            parser = state.get("sse_parser")
+                            terminal = record.request_status != "total_timeout" or (
+                                parser is not None and parser.done
+                            )
+                            await wrapped_send({
+                                "type": "http.response.body",
+                                "body": b"" if terminal else timeout_event("total_timeout"),
+                                "more_body": False,
+                            })
         except ClientDisconnect:
             record.fail_if_unset("client_disconnect")
             raise
@@ -136,6 +188,11 @@ class RequestLifecycleMiddleware:
             record.ended_at = now_ms()
             if record.request_status is None:
                 record.request_status = "success"
+            parser = state.get("sse_parser")
+            print(f"request_id={record.request_id}, request_status={record.request_status}, "
+                  f"error_code={record.error_code}, usage_status={record.usage_status}, "
+                  f"parse_error_cnt={parser.parse_error if parser else 0}, prompt_tokens={record.prompt_tokens}, "
+                  f"completion_tokens={record.completion_tokens}")
             try:
                 with CancelScope(shield=True):
                     await asyncio.to_thread(storage.insert_record, record)
@@ -146,43 +203,139 @@ class RequestLifecycleMiddleware:
 app.add_middleware(RequestLifecycleMiddleware)
 
 
+class SSEEventTooLarge(Exception):
+    pass
+
+
 class SSEParser:
-    def __init__(self):
+    boundary = re.compile(rb"\r?\n\r?\n")
+
+    def __init__(self, max_event_bytes: int = MAX_SSE_EVENT_BYTES):
+        if max_event_bytes <= 0:
+            raise ValueError("max_event_bytes must be positive")
+        self.max_event_bytes = max_event_bytes
         self.buffer = bytearray()
         self.parse_error = 0
+        self.done = False
+        self.trailing_bytes = 0
+
+    def _parse(self, frame):
+        if not frame.startswith(b"data:"):
+            return None
+        data = frame[5:].strip()
+        if data == b"[DONE]":
+            self.done = True
+            return None
+        try:
+            result = json.loads(data)
+            if isinstance(result, dict):
+                return result
+        except (ValueError, RecursionError):
+            pass
+        self.parse_error += 1
+        return None
+
+    def frames(self, chunk):
+        if self.done:
+            return
+        offset = 0
+        while offset < len(chunk):
+            # At most three bytes of the previous input can start a split CRLF pair.
+            start = max(0, len(self.buffer) - 3)
+            end = min(len(chunk), offset + self.max_event_bytes - len(self.buffer))
+            self.buffer.extend(memoryview(chunk)[offset:end])
+            offset = end
+            while match := self.boundary.search(self.buffer, start):
+                frame = bytes(self.buffer[:match.end()])
+                del self.buffer[:match.end()]
+                start = 0
+                event = self._parse(frame)
+                if self.done:
+                    self.trailing_bytes = len(self.buffer) + len(chunk) - offset
+                    self.buffer.clear()
+                    yield frame, event
+                    return
+                yield frame, event
+            # A full buffer without a delimiter cannot fit a complete event.
+            if len(self.buffer) == self.max_event_bytes:
+                self.buffer.clear()
+                self.parse_error += 1
+                raise SSEEventTooLarge(self.max_event_bytes)
 
     def feed(self, chunk):
-        self.buffer.extend(chunk)
-        while (pos := self.buffer.find(b"\n\n")) != -1:
-            try:
-                event = bytes(self.buffer[:pos])
-                del self.buffer[:pos + 2]
-                if not event.startswith(b"data:"):
-                    continue
-                data = event[5:].strip()
-                if data == b"[DONE]":
-                    continue
-                result = json.loads(data)
-                if not isinstance(result, dict):
-                    raise Exception("data should be a dict.")
-                yield result
-            except Exception:
-                self.parse_error += 1
+        for _, event in self.frames(chunk):
+            if event is not None:
+                yield event
+
 
 class UpstreamStreamError(Exception):
     pass
 
-async def stream_upstream(
-    response: httpx.Response, record: RequestRecord, reservation: QuotaReservation
-):
-    parser = SSEParser()
+
+async def drain_upstream(iterator, trailing_bytes: int, timeout: float):
+    """Best-effort HTTP connection reuse after the terminal SSE event."""
+    if trailing_bytes >= MAX_DRAIN_BYTES:
+        return
     try:
-        async for chunk in response.aiter_bytes():
-            for event in parser.feed(chunk):
-                record.observe(event, reservation)
-            yield chunk
+        with move_on_after(timeout) as drain:
+            async for chunk in iterator:
+                trailing_bytes += len(chunk)
+                if trailing_bytes >= MAX_DRAIN_BYTES:
+                    return
+                # Buffered reads may complete without yielding to the deadline.
+                await asyncio.sleep(0)
+        if drain.cancel_called:
+            drain_timeouts.inc()
+    except httpx.HTTPError:
+        # The client already received [DONE]. The caller closes the broken response.
+        return
+
+
+async def stream_upstream(
+    response: httpx.Response, record: RequestRecord, reservation: QuotaReservation,
+    timer: StreamTimeout, parser: SSEParser,
+):
+    iterator = response.aiter_bytes().__aiter__()
+    try:
+        while True:
+            try:
+                # Yield to cancellation even when the upstream has buffered many events.
+                await asyncio.sleep(0)
+                with timer.reading():
+                    chunk = await anext(iterator)
+            except StopAsyncIteration:
+                break
+            for frame, event in parser.frames(chunk):
+                if event is not None:
+                    record.observe(event, reservation)
+                    if has_output(event):
+                        timer.on_output()
+                with timer.forwarding():
+                    yield frame
+                if parser.done:
+                    # Commit the business result before best-effort transport cleanup.
+                    if record.request_status is None:
+                        record.request_status = "success"
+                    await drain_upstream(iterator, parser.trailing_bytes, timer.config.drain)
+                    return
+        if parser.buffer:
+            yield bytes(parser.buffer)
         if record.request_status is None:
             record.request_status = "success"
+    except SSEEventTooLarge:
+        record.fail_if_unset("upstream_error", "sse_event_too_large")
+        await close_upstream(response)
+        if record.error_code == "sse_event_too_large":
+            error = {"error": {
+                "message": f"Upstream SSE event exceeds {parser.max_event_bytes} bytes.",
+                "type": "server_error", "param": None, "code": "sse_event_too_large",
+            }}
+            yield f"data: {json.dumps(error)}\n\n".encode()
+    except StreamTimeoutError as exc:
+        record.fail_if_unset(exc.code)
+        await close_upstream(response)
+        if record.request_status == exc.code:
+            yield timeout_event(exc.code)
     except httpx.HTTPError as ex:
         record.fail_if_unset("upstream_error", type(ex).__name__)
         raise UpstreamStreamError(f"Upstream error: {type(ex).__name__}") from ex
@@ -194,12 +347,7 @@ async def stream_upstream(
         record.fail_if_unset("internal_error", type(ex).__name__)
         raise
     finally:
-        with CancelScope(shield=True), suppress(asyncio.CancelledError):
-            await response.aclose()
-        print(f"request_id={record.request_id}, request_status={record.request_status}, "
-              f"error_code={record.error_code}, usage_status={record.usage_status}, "
-              f"parse_error_cnt={parser.parse_error}, prompt_tokens={record.prompt_tokens}, "
-              f"completion_tokens={record.completion_tokens}")
+        await close_upstream(response)
 
 
 def quota_error_response(rejection: QuotaRejection, record: RequestRecord | None = None) -> JSONResponse:
@@ -273,7 +421,7 @@ async def proxy(request: Request):
 
     # RequestLifecycleMiddleware 初始化 request.state.cleanup_stack，
     # 并在整个请求结束（包括流式响应）后统一释放并发名额。
-    # 直接调用 proxy() 的单元测试需要自行初始化并管理该 ExitStack。
+    # 直接调用 proxy() 的单元测试需要自行初始化并管理该 AsyncExitStack。
     stack = request.state.cleanup_stack
     borrower = object()
     try:
@@ -358,8 +506,15 @@ async def proxy(request: Request):
         headers=headers,
     )
 
+    timer = StreamTimeout(TIMEOUTS)
     try:
-        response = await client.send(upstream_request, stream=True)
+        with timer.reading():
+            response = await client.send(upstream_request, stream=True)
+            # Also cover cancellation before the response generator starts.
+            stack.push_async_callback(close_upstream, response)
+    except StreamTimeoutError as exc:
+        record.fail_if_unset(exc.code)
+        return JSONResponse(timeout_error(exc.code), status_code=504)
     except httpx.HTTPError as ex:
         record.request_status = "upstream_error"
         if isinstance(ex, httpx.PoolTimeout):
@@ -388,11 +543,12 @@ async def proxy(request: Request):
                 media_type=response.headers.get("content-type")
             )
         finally:
-            await response.aclose()
+            await close_upstream(response)
 
     quota_reservation.upstream_accepted = True
+    request.state.sse_parser = SSEParser(MAX_SSE_EVENT_BYTES)
     return QueueStreamingResponse(
-        stream_upstream(response, record, quota_reservation),
+        stream_upstream(response, record, quota_reservation, timer, request.state.sse_parser),
         media_type="text/event-stream"
     )
 

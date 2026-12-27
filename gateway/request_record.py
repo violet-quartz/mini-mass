@@ -29,6 +29,18 @@ def token_count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def has_output(event: dict) -> bool:
+    choices = event.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            if isinstance(delta, dict) and any(
+                delta.get(key) for key in ("content", "reasoning_content", "tool_calls")
+            ):
+                return True
+    return False
+
+
 @dataclass(slots=True)
 class RequestRecord:
     request_id: str
@@ -60,14 +72,8 @@ class RequestRecord:
             return
 
         choices = event.get("choices")
-        if self.first_output_time is None and isinstance(choices, list):
-            for choice in choices:
-                delta = choice.get("delta") if isinstance(choice, dict) else None
-                if isinstance(delta, dict) and any(
-                    delta.get(key) for key in ("content", "reasoning_content", "tool_calls")
-                ):
-                    self.first_output_time = now_ms()
-                    break
+        if self.first_output_time is None and has_output(event):
+            self.first_output_time = now_ms()
 
         usage = event.get("usage")
         if not isinstance(usage, dict) or self.usage_status == "FINAL":

@@ -18,20 +18,11 @@
 - Engine Metrics 统计的是引擎启动之后全部 request 的一些汇总指标（如 Engine Aggregate Tokens），可以用来和 gateway 的数据进行对比，来观测 gateway 计量数据的准确性
 
 ### 4.2 Streaming Metering Architecture
-- 选择 Inline Parsing。因为在单 Worker、单 Event Loop情况下， Independent Metering Task 并不能实现 CPU 并行处理，同时实现复杂，需要考虑 queue 满的情况以及产生背压的情况。
-```python
-async for chunk in response.aiter_raw():
-    if metering_enabled:
-        try:
-            usage_parser.feed(chunk)
-        except MeteringError:
-            record_metering_error()
-    await response_queue.put(chunk)
-```
-- Parser 需要攒包
-- Parser 如果还没有等到完整 Event，只攒包，然后直接返回
-- Parser Buffer 容量设置最大字节数，当 Parser 收到完整 Event 后，应当及时移除已经处理的数据
-- 继续转发，按最大值预留计算 usage
+Gateway 在转发路径中同步解析 SSE。每次收到新数据时，最多回看上一次缓冲区末尾的 3 字节，以识别跨块的 LF 或 CRLF 空行。完整事件按原始字节转发，未完成的事件留在当前请求的缓冲区。
+
+- `MAX_SSE_EVENT_BYTES` 默认 262144 字节，包含事件末尾空行。每个事件独立计数，同一个 HTTP 块可以包含多条合法事件。
+- 完整事件中的 JSON 无效时，增加解析错误计数，继续转发和解析后续事件。事件超过字节上限时，丢弃未完成事件并关闭上游响应，向下游发送 `sse_event_too_large` 错误并正常结束 HTTP 响应。没有 Final Usage 时保留预扣。
+- 转发 `[DONE]` 后停止解析和计量，丢弃后续字节。为复用 HTTP 连接，最多排空 1 秒（`DRAIN_TIMEOUT_SECONDS`），累计达到 65536 字节（`MAX_DRAIN_BYTES`）时停止继续读取。同块尾部也计入预算。排空失败不改变已记录的业务结果。
 
 ### 4.3 Usage State & Record
 
