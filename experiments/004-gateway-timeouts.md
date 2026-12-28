@@ -1,5 +1,15 @@
 # 实验 004 · Gateway 流式请求超时
 
+实验环境：
+
+| 项目 | 配置 |
+|---|---|
+| 操作系统 | macOS 13.2.1（22D68），Apple Silicon（arm64） |
+| Python 环境 | Python 3.14.6，使用 uv 0.13.13 管理依赖 |
+| 服务端 | FastAPI 0.166.0、Starlette 1.10.0、Uvicorn 0.56.0 |
+| 客户端 | HTTPX 0.29.0，通过 test_client.py 发起请求 |
+| 代码 commit | 86a07895286f75f0e80f40bd2fa08a63ad0d59da |
+
 ## 1. 计时规则
 
 | 环境变量 | 默认值（秒） | 计时范围 |
