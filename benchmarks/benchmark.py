@@ -92,7 +92,7 @@ async def benchmark(
     barrier: asyncio.Barrier,
     request_ids: Iterator[int],
     url: str,
-) -> list[Latency | None]:
+) -> tuple[int, int, list[Latency | None]]:
     results = []
     async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, read=60.0)) as client:
         warmup_end = time.monotonic() + warmup_seconds
@@ -100,9 +100,11 @@ async def benchmark(
             await send_request(client, client_id, "warmup", url)
 
         await barrier.wait()
+        start_ms = time.time_ns() // 1_000_000
         for request_id in request_ids:
             results.append(await send_request(client, client_id, str(request_id), url))
-    return results
+        end_ms = time.time_ns() // 1_000_000
+    return start_ms, end_ms, results
 
 
 def print_latency(name: str, samples: list[float]):
@@ -134,7 +136,9 @@ async def main(concurrency: int, num_requests: int = 1000, warmup: float = 10, u
             tg.create_task(benchmark(i, warmup, barrier, request_ids, url))
             for i in range(concurrency)
         ]
-    print_summary([result for task in tasks for result in task.result()])
+    starts, ends, batches = zip(*(task.result() for task in tasks))
+    print(f"WindowMs={min(starts)}..{max(ends)}")
+    print_summary([result for batch in batches for result in batch])
 
 
 if __name__ == "__main__":

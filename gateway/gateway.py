@@ -28,6 +28,7 @@ from gateway.rate_limiting import (
 )
 from gateway.request_record import RequestRecord, error_code, has_output, now_ms
 from gateway.request_timing import RequestTiming
+from runtime_monitor import runtime_monitor
 from gateway.stream_timeout import (
     StreamTimeout, StreamTimeoutError, TimeoutConfig, timeout_error, timeout_event,
 )
@@ -70,7 +71,8 @@ async def lifespan(app: FastAPI):
     )
     app.state.http_client = client
     try:
-        yield
+        async with runtime_monitor("gateway"):
+            yield
     finally:
         await client.aclose()
 
@@ -518,6 +520,7 @@ async def proxy(request: Request):
         with timer.reading():
             timing.upstream_start = monotonic_ns()
             response = await client.send(upstream_request, stream=True)
+            timing.headers_received = monotonic_ns()
             # Also cover cancellation before the response generator starts.
             stack.push_async_callback(close_upstream, response)
     except StreamTimeoutError as exc:

@@ -130,6 +130,7 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(value >= 0 for value in ms.values()))
         self.assertAlmostEqual(ms["gateway_ttft"],
                                ms["before_upstream"] + ms["upstream_wait"] + ms["forward"])
+        self.assertAlmostEqual(ms["upstream_wait"], ms["to_headers"] + ms["headers_to_output"])
         self.assertAlmostEqual(ms["insert_total"],
                                ms["worker_wait"] + ms["sqlite_write"] + ms["loop_resume"])
 

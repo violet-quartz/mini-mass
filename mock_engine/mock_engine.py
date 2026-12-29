@@ -26,6 +26,7 @@ from chat_protocol import (
     ChatCompletionUsage,
     StreamOptions,
 )
+from runtime_monitor import runtime_monitor
 from streaming_response import QueueStreamingResponse
 from tokenizer_utils import count_prompt_tokens, load_tokenizer
 
@@ -33,7 +34,8 @@ from tokenizer_utils import count_prompt_tokens, load_tokenizer
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.tokenizer = await load_tokenizer()
-    yield
+    async with runtime_monitor("engine"):
+        yield
 
 
 app = FastAPI(lifespan=lifespan)

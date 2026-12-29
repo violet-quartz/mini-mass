@@ -18,6 +18,7 @@ def elapsed_ms(start: int | None, end: int | None) -> float | None:
 class RequestTiming:
     received: int = field(default_factory=monotonic_ns)
     upstream_start: int | None = None
+    headers_received: int | None = None
     first_output: int | None = None
     forwarded: int | None = None
     settlement_ms: float | None = None
@@ -47,6 +48,8 @@ class RequestTiming:
         return {
             "before_upstream": elapsed_ms(self.received, self.upstream_start),
             "upstream_wait": elapsed_ms(self.upstream_start, self.first_output),
+            "to_headers": elapsed_ms(self.upstream_start, self.headers_received),
+            "headers_to_output": elapsed_ms(self.headers_received, self.first_output),
             "forward": elapsed_ms(self.first_output, self.forwarded),
             "gateway_ttft": elapsed_ms(self.received, self.forwarded),
             "settlement": self.settlement_ms,
