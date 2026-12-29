@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+from time import monotonic_ns
 from uuid import uuid4
 
 from anyio import CancelScope, CapacityLimiter, WouldBlock, move_on_after
@@ -26,6 +27,7 @@ from gateway.rate_limiting import (
     TenantRateLimiter,
 )
 from gateway.request_record import RequestRecord, error_code, has_output, now_ms
+from gateway.request_timing import RequestTiming
 from gateway.stream_timeout import (
     StreamTimeout, StreamTimeoutError, TimeoutConfig, timeout_error, timeout_event,
 )
@@ -113,7 +115,9 @@ class RequestLifecycleMiddleware:
             await self.app(scope, receive, send)
             return
         
+        timing = RequestTiming()
         state = scope.setdefault("state", {})
+        state["timing"] = timing
         headers = Headers(scope=scope)
         record = RequestRecord(request_id=uuid4().hex)
         client_ids = headers.getlist("X-Request-ID")
@@ -184,15 +188,31 @@ class RequestLifecycleMiddleware:
         finally:
             record.ended_at = now_ms()
             parser = state.get("sse_parser")
-            print(f"request_id={record.request_id}, request_status={record.request_status}, "
-                  f"error_code={record.error_code}, usage_status={record.usage_status}, "
-                  f"parse_error_cnt={parser.parse_error if parser else 0}, prompt_tokens={record.prompt_tokens}, "
-                  f"completion_tokens={record.completion_tokens}")
             try:
                 with CancelScope(shield=True):
-                    await asyncio.to_thread(storage.insert_record, record)
+                    timing.submitted = monotonic_ns()
+                    try:
+                        await asyncio.to_thread(timing.insert, record)
+                    finally:
+                        timing.resumed = monotonic_ns()
             except Exception as ex:
                 print(f"request_id={record.request_id}, failed to insert request record: {ex!r}")
+            finally:
+                print(json.dumps({
+                    "event": "gateway_request",
+                    "request_id": record.request_id,
+                    "client_request_id": record.client_request_id,
+                    "start_at": record.start_at,
+                    "request_status": record.request_status,
+                    "error_code": record.error_code,
+                    "usage_status": record.usage_status,
+                    "parse_error_cnt": parser.parse_error if parser else 0,
+                    "prompt_tokens": record.prompt_tokens,
+                    "completion_tokens": record.completion_tokens,
+                    "insert_ok": timing.insert_ok,
+                    "timing_ms": timing.durations_ms(),
+                }))
+
 
 
 app.add_middleware(RequestLifecycleMiddleware)
@@ -288,7 +308,7 @@ async def drain_upstream(iterator, trailing_bytes: int, timeout: float):
 
 async def stream_upstream(
     response: httpx.Response, record: RequestRecord, reservation: QuotaReservation,
-    timer: StreamTimeout, parser: SSEParser,
+    timer: StreamTimeout, parser: SSEParser, timing: RequestTiming,
 ):
     iterator = response.aiter_bytes().__aiter__()
     try:
@@ -298,15 +318,23 @@ async def stream_upstream(
                 await asyncio.sleep(0)
                 with timer.reading():
                     chunk = await anext(iterator)
+                    if timing.first_output is None:
+                        received = monotonic_ns()
             except StopAsyncIteration:
                 break
             for frame, event in parser.frames(chunk):
                 if event is not None:
                     record.observe(event, reservation)
                     if has_output(event):
+                        if timing.first_output is None and "error" not in event:
+                            # The chunk that completes the first output event.
+                            timing.first_output = received
                         timer.on_output()
                 with timer.forwarding():
                     yield frame
+                    # Resumption means ASGI send returned successfully.
+                    if timing.first_output is not None and timing.forwarded is None:
+                        timing.forwarded = monotonic_ns()
                 if parser.done:
                     # Commit the business result before best-effort transport cleanup.
                     record.finish("success")
@@ -463,7 +491,8 @@ async def proxy(request: Request):
         return quota_error_response(quota_reservation, record)
 
     record.reserved_tokens = quota_reservation.estimated_tokens
-    stack.callback(record.settle, quota_reservation)
+    timing: RequestTiming = request.state.timing
+    stack.callback(timing.settle, record, quota_reservation)
     if "max_tokens" not in payload:
         payload["max_tokens"] = 1024
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -487,6 +516,7 @@ async def proxy(request: Request):
     timer = StreamTimeout(ttft=TIMEOUTS.ttft, inter_token=TIMEOUTS.inter_token)
     try:
         with timer.reading():
+            timing.upstream_start = monotonic_ns()
             response = await client.send(upstream_request, stream=True)
             # Also cover cancellation before the response generator starts.
             stack.push_async_callback(close_upstream, response)
@@ -524,7 +554,7 @@ async def proxy(request: Request):
     quota_reservation.upstream_accepted = True
     request.state.sse_parser = SSEParser(MAX_SSE_EVENT_BYTES)
     return QueueStreamingResponse(
-        stream_upstream(response, record, quota_reservation, timer, request.state.sse_parser),
+        stream_upstream(response, record, quota_reservation, timer, request.state.sse_parser, timing),
         media_type="text/event-stream"
     )
 

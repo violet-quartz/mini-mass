@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -113,6 +114,37 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
             "model": model, "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": max_tokens, "stream": True,
         })
+
+    async def test_gateway_timing(self):
+        self.handler.return_value = httpx.Response(200, content=(
+            b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+            b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+            b'data: [DONE]\n\n'
+        ))
+        with patch("builtins.print") as log:
+            response = await self.send()
+        row = json.loads(log.call_args.args[0])
+        self.assertEqual(row["request_id"], response.headers["X-Request-ID"])
+        self.assertTrue(row["insert_ok"])
+        ms = row["timing_ms"]
+        self.assertTrue(all(value >= 0 for value in ms.values()))
+        self.assertAlmostEqual(ms["gateway_ttft"],
+                               ms["before_upstream"] + ms["upstream_wait"] + ms["forward"])
+        self.assertAlmostEqual(ms["insert_total"],
+                               ms["worker_wait"] + ms["sqlite_write"] + ms["loop_resume"])
+
+    async def test_missing_output_and_failed_insert(self):
+        self.handler.return_value = httpx.Response(200, content=b'data: [DONE]\n\n')
+        with patch.object(storage, "insert_record", side_effect=sqlite3.Error("locked")), \
+                patch("builtins.print") as log:
+            await self.send()
+        row = json.loads(log.call_args.args[0])
+        self.assertFalse(row["insert_ok"])
+        ms = row["timing_ms"]
+        self.assertIsNone(ms["upstream_wait"])
+        self.assertIsNone(ms["forward"])
+        self.assertIsNone(ms["gateway_ttft"])
+        self.assertGreaterEqual(ms["sqlite_write"], 0)
 
     async def test_final_usage_and_generated_id(self):
         self.handler.return_value = httpx.Response(200, content=(
@@ -262,8 +294,12 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
             if message["type"] == "http.response.body":
                 raise OSError("downstream closed")
 
-        with self.assertRaises(ClientDisconnect):
+        with patch("builtins.print") as log, self.assertRaises(ClientDisconnect):
             await self.send_asgi(send)
+        ms = json.loads(log.call_args.args[0])["timing_ms"]
+        self.assertIsNotNone(ms["upstream_wait"])
+        self.assertIsNone(ms["forward"])
+        self.assertIsNone(ms["gateway_ttft"])
         record, = self.records
         self.assertEqual((record.http_status, record.request_status), (200, "client_disconnect"))
         self.assertEqual(record.settlement_status, "reserved")

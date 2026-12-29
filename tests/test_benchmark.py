@@ -77,3 +77,22 @@ def test_custom_target(monkeypatch):
             assert await bench.send_request(client, 0, "1", url) is not None
 
     asyncio.run(run())
+
+
+def test_gateway_timing_summary(capsys):
+    import json
+    from scripts.summarize_gateway_timing import summarize
+
+    def line(client_id, ms, status="success"):
+        return json.dumps({
+            "event": "gateway_request", "request_status": status,
+            "client_request_id": client_id, "insert_ok": True,
+            "timing_ms": {"gateway_ttft": ms, "settlement": None},
+        })
+
+    summarize(["INFO", line("client0-warmup", 200), line("client0-0", 1),
+               line("client0-1", 3), line("client1-2", 10, "engine_error")])
+    output = capsys.readouterr().out
+    assert "Requests=3  Success=2  Failed=1" in output
+    assert "| gateway_ttft | 2 | 2.000000 | 2.980000 |" in output
+    assert "settlement" not in output
