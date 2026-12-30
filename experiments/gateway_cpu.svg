@@ -1,0 +1,491 @@
+<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg version="1.1" width="1200" height="874" onload="init(evt)" viewBox="0 0 1200 874" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno"><!--Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples.--><!--NOTES: --><defs><linearGradient id="background" y1="0" y2="1" x1="0" x2="0"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs><style type="text/css">
+text { font-family:monospace; font-size:12px }
+#title { text-anchor:middle; font-size:17px; }
+#matched { text-anchor:end; }
+#search { text-anchor:end; opacity:0.1; cursor:pointer; }
+#search:hover, #search.show { opacity:1; }
+#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+#unzoom { cursor:pointer; }
+#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+.hide { display:none; }
+.parent { opacity:0.5; }
+</style><script type="text/ecmascript"><![CDATA[
+        var nametype = 'Function:';
+        var fontsize = 12;
+        var fontwidth = 0.59;
+        var xpad = 10;
+        var inverted = true;
+        var searchcolor = 'rgb(230,0,230)';
+        var fluiddrawing = true;
+        var truncate_text_right = false;
+    ]]><![CDATA["use strict";
+var details, searchbtn, unzoombtn, matchedtxt, svg, searching, frames, known_font_width;
+function init(evt) {
+    details = document.getElementById("details").firstChild;
+    searchbtn = document.getElementById("search");
+    unzoombtn = document.getElementById("unzoom");
+    matchedtxt = document.getElementById("matched");
+    svg = document.getElementsByTagName("svg")[0];
+    frames = document.getElementById("frames");
+    known_font_width = get_monospace_width(frames);
+    total_samples = parseInt(frames.attributes.total_samples.value);
+    searching = 0;
+
+    // Use GET parameters to restore a flamegraph's state.
+    var restore_state = function() {
+        var params = get_params();
+        if (params.x && params.y)
+            zoom(find_group(document.querySelector('[*|x="' + params.x + '"][y="' + params.y + '"]')));
+        if (params.s)
+            search(params.s);
+    };
+
+    if (fluiddrawing) {
+        // Make width dynamic so the SVG fits its parent's width.
+        svg.removeAttribute("width");
+        // Edge requires us to have a viewBox that gets updated with size changes.
+        var isEdge = /Edge\/\d./i.test(navigator.userAgent);
+        if (!isEdge) {
+            svg.removeAttribute("viewBox");
+        }
+        var update_for_width_change = function() {
+            if (isEdge) {
+                svg.attributes.viewBox.value = "0 0 " + svg.width.baseVal.value + " " + svg.height.baseVal.value;
+            }
+
+            // Keep consistent padding on left and right of frames container.
+            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+
+            // Text truncation needs to be adjusted for the current width.
+            update_text_for_elements(frames.children);
+
+            // Keep search elements at a fixed distance from right edge.
+            var svgWidth = svg.width.baseVal.value;
+            searchbtn.attributes.x.value = svgWidth - xpad;
+            matchedtxt.attributes.x.value = svgWidth - xpad;
+        };
+        window.addEventListener('resize', function() {
+            update_for_width_change();
+        });
+        // This needs to be done asynchronously for Safari to work.
+        setTimeout(function() {
+            unzoom();
+            update_for_width_change();
+            restore_state();
+        }, 0);
+    } else {
+        restore_state();
+    }
+}
+// event listeners
+window.addEventListener("click", function(e) {
+    var target = find_group(e.target);
+    if (target) {
+        if (target.nodeName == "a") {
+            if (e.ctrlKey === false) return;
+            e.preventDefault();
+        }
+        if (target.classList.contains("parent")) unzoom();
+        zoom(target);
+
+        // set parameters for zoom state
+        var el = target.querySelector("rect");
+        if (el && el.attributes && el.attributes.y && el.attributes["fg:x"]) {
+            var params = get_params()
+            params.x = el.attributes["fg:x"].value;
+            params.y = el.attributes.y.value;
+            history.replaceState(null, null, parse_params(params));
+        }
+    }
+    else if (e.target.id == "unzoom") {
+        unzoom();
+
+        // remove zoom state
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    }
+    else if (e.target.id == "search") search_prompt();
+}, false)
+// mouse-over for info
+// show
+window.addEventListener("mouseover", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = nametype + " " + g_to_text(target);
+}, false)
+// clear
+window.addEventListener("mouseout", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = ' ';
+}, false)
+// ctrl-F for search
+window.addEventListener("keydown",function (e) {
+    if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+        e.preventDefault();
+        search_prompt();
+    }
+}, false)
+// functions
+function get_params() {
+    var params = {};
+    var paramsarr = window.location.search.substr(1).split('&');
+    for (var i = 0; i < paramsarr.length; ++i) {
+        var tmp = paramsarr[i].split("=");
+        if (!tmp[0] || !tmp[1]) continue;
+        params[tmp[0]]  = decodeURIComponent(tmp[1]);
+    }
+    return params;
+}
+function parse_params(params) {
+    var uri = "?";
+    for (var key in params) {
+        uri += key + '=' + encodeURIComponent(params[key]) + '&';
+    }
+    if (uri.slice(-1) == "&")
+        uri = uri.substring(0, uri.length - 1);
+    if (uri == '?')
+        uri = window.location.href.split('?')[0];
+    return uri;
+}
+function find_child(node, selector) {
+    var children = node.querySelectorAll(selector);
+    if (children.length) return children[0];
+    return;
+}
+function find_group(node) {
+    var parent = node.parentElement;
+    if (!parent) return;
+    if (parent.id == "frames") return node;
+    return find_group(parent);
+}
+function orig_save(e, attr, val) {
+    if (e.attributes["fg:orig_" + attr] != undefined) return;
+    if (e.attributes[attr] == undefined) return;
+    if (val == undefined) val = e.attributes[attr].value;
+    e.setAttribute("fg:orig_" + attr, val);
+}
+function orig_load(e, attr) {
+    if (e.attributes["fg:orig_"+attr] == undefined) return;
+    e.attributes[attr].value = e.attributes["fg:orig_" + attr].value;
+    e.removeAttribute("fg:orig_" + attr);
+}
+function g_to_text(e) {
+    var text = find_child(e, "title").firstChild.nodeValue;
+    return (text)
+}
+function g_to_func(e) {
+    var func = g_to_text(e);
+    // if there's any manipulation we want to do to the function
+    // name before it's searched, do it here before returning.
+    return (func);
+}
+function get_monospace_width(frames) {
+    // Given the id="frames" element, return the width of text characters if
+    // this is a monospace font, otherwise return 0.
+    text = find_child(frames.children[0], "text");
+    originalContent = text.textContent;
+    text.textContent = "!";
+    bangWidth = text.getComputedTextLength();
+    text.textContent = "W";
+    wWidth = text.getComputedTextLength();
+    text.textContent = originalContent;
+    if (bangWidth === wWidth) {
+        return bangWidth;
+    } else {
+        return 0;
+    }
+}
+function update_text_for_elements(elements) {
+    // In order to render quickly in the browser, you want to do one pass of
+    // reading attributes, and one pass of mutating attributes. See
+    // https://web.dev/avoid-large-complex-layouts-and-layout-thrashing/ for details.
+
+    // Fall back to inefficient calculation, if we're variable-width font.
+    // TODO This should be optimized somehow too.
+    if (known_font_width === 0) {
+        for (var i = 0; i < elements.length; i++) {
+            update_text(elements[i]);
+        }
+        return;
+    }
+
+    var textElemNewAttributes = [];
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var r = find_child(e, "rect");
+        var t = find_child(e, "text");
+        var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+        var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+        var newX = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+        // Smaller than this size won't fit anything
+        if (w < 2 * known_font_width) {
+            textElemNewAttributes.push([newX, ""]);
+            continue;
+        }
+
+        // Fit in full text width
+        if (txt.length * known_font_width < w) {
+            textElemNewAttributes.push([newX, txt]);
+            continue;
+        }
+
+        var substringLength = Math.floor(w / known_font_width) - 2;
+        if (truncate_text_right) {
+            // Truncate the right side of the text.
+            textElemNewAttributes.push([newX, txt.substring(0, substringLength) + ".."]);
+            continue;
+        } else {
+            // Truncate the left side of the text.
+            textElemNewAttributes.push([newX, ".." + txt.substring(txt.length - substringLength, txt.length)]);
+            continue;
+        }
+    }
+
+    console.assert(textElemNewAttributes.length === elements.length, "Resize failed, please file a bug at https://github.com/jonhoo/inferno/");
+
+    // Now that we know new textContent, set it all in one go so we don't refresh a bazillion times.
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var values = textElemNewAttributes[i];
+        var t = find_child(e, "text");
+        t.attributes.x.value = values[0];
+        t.textContent = values[1];
+    }
+}
+
+function update_text(e) {
+    var r = find_child(e, "rect");
+    var t = find_child(e, "text");
+    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+    t.attributes.x.value = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+    // Smaller than this size won't fit anything
+    if (w < 2 * fontsize * fontwidth) {
+        t.textContent = "";
+        return;
+    }
+    t.textContent = txt;
+    // Fit in full text width
+    if (t.getComputedTextLength() < w)
+        return;
+    if (truncate_text_right) {
+        // Truncate the right side of the text.
+        for (var x = txt.length - 2; x > 0; x--) {
+            if (t.getSubStringLength(0, x + 2) <= w) {
+                t.textContent = txt.substring(0, x) + "..";
+                return;
+            }
+        }
+    } else {
+        // Truncate the left side of the text.
+        for (var x = 2; x < txt.length; x++) {
+            if (t.getSubStringLength(x - 2, txt.length) <= w) {
+                t.textContent = ".." + txt.substring(x, txt.length);
+                return;
+            }
+        }
+    }
+    t.textContent = "";
+}
+// zoom
+function zoom_reset(e) {
+    if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * parseInt(e.attributes["fg:x"].value) / total_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / total_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_reset(c[i]);
+    }
+}
+function zoom_child(e, x, zoomed_width_samples) {
+    if (e.tagName == "text") {
+        var parent_x = parseFloat(find_child(e.parentNode, "rect[x]").attributes.x.value);
+        e.attributes.x.value = format_percent(parent_x + (100 * 3 / frames.attributes.width.value));
+    } else if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * (parseInt(e.attributes["fg:x"].value) - x) / zoomed_width_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / zoomed_width_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_child(c[i], x, zoomed_width_samples);
+    }
+}
+function zoom_parent(e) {
+    if (e.attributes) {
+        if (e.attributes.x != undefined) {
+            e.attributes.x.value = "0.0%";
+        }
+        if (e.attributes.width != undefined) {
+            e.attributes.width.value = "100.0%";
+        }
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_parent(c[i]);
+    }
+}
+function zoom(node) {
+    var attr = find_child(node, "rect").attributes;
+    var width = parseInt(attr["fg:w"].value);
+    var xmin = parseInt(attr["fg:x"].value);
+    var xmax = xmin + width;
+    var ymin = parseFloat(attr.y.value);
+    unzoombtn.classList.remove("hide");
+    var el = frames.children;
+    var to_update_text = [];
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        var a = find_child(e, "rect").attributes;
+        var ex = parseInt(a["fg:x"].value);
+        var ew = parseInt(a["fg:w"].value);
+        // Is it an ancestor
+        if (!inverted) {
+            var upstack = parseFloat(a.y.value) > ymin;
+        } else {
+            var upstack = parseFloat(a.y.value) < ymin;
+        }
+        if (upstack) {
+            // Direct ancestor
+            if (ex <= xmin && (ex+ew) >= xmax) {
+                e.classList.add("parent");
+                zoom_parent(e);
+                to_update_text.push(e);
+            }
+            // not in current path
+            else
+                e.classList.add("hide");
+        }
+        // Children maybe
+        else {
+            // no common path
+            if (ex < xmin || ex >= xmax) {
+                e.classList.add("hide");
+            }
+            else {
+                zoom_child(e, xmin, width);
+                to_update_text.push(e);
+            }
+        }
+    }
+    update_text_for_elements(to_update_text);
+}
+function unzoom() {
+    unzoombtn.classList.add("hide");
+    var el = frames.children;
+    for(var i = 0; i < el.length; i++) {
+        el[i].classList.remove("parent");
+        el[i].classList.remove("hide");
+        zoom_reset(el[i]);
+    }
+    update_text_for_elements(el);
+}
+// search
+function reset_search() {
+    var el = document.querySelectorAll("#frames rect");
+    for (var i = 0; i < el.length; i++) {
+        orig_load(el[i], "fill")
+    }
+    var params = get_params();
+    delete params.s;
+    history.replaceState(null, null, parse_params(params));
+}
+function search_prompt() {
+    if (!searching) {
+        var term = prompt("Enter a search term (regexp " +
+            "allowed, eg: ^ext4_)", "");
+        if (term != null) {
+            search(term)
+        }
+    } else {
+        reset_search();
+        searching = 0;
+        searchbtn.classList.remove("show");
+        searchbtn.firstChild.nodeValue = "Search"
+        matchedtxt.classList.add("hide");
+        matchedtxt.firstChild.nodeValue = ""
+    }
+}
+function search(term) {
+    var re = new RegExp(term);
+    var el = frames.children;
+    var matches = new Object();
+    var maxwidth = 0;
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        // Skip over frames which are either not visible, or below the zoomed-to frame
+        if (e.classList.contains("hide") || e.classList.contains("parent")) {
+            continue;
+        }
+        var func = g_to_func(e);
+        var rect = find_child(e, "rect");
+        if (func == null || rect == null)
+            continue;
+        // Save max width. Only works as we have a root frame
+        var w = parseInt(rect.attributes["fg:w"].value);
+        if (w > maxwidth)
+            maxwidth = w;
+        if (func.match(re)) {
+            // highlight
+            var x = parseInt(rect.attributes["fg:x"].value);
+            orig_save(rect, "fill");
+            rect.attributes.fill.value = searchcolor;
+            // remember matches
+            if (matches[x] == undefined) {
+                matches[x] = w;
+            } else {
+                if (w > matches[x]) {
+                    // overwrite with parent
+                    matches[x] = w;
+                }
+            }
+            searching = 1;
+        }
+    }
+    if (!searching)
+        return;
+    var params = get_params();
+    params.s = term;
+    history.replaceState(null, null, parse_params(params));
+
+    searchbtn.classList.add("show");
+    searchbtn.firstChild.nodeValue = "Reset Search";
+    // calculate percent matched, excluding vertical overlap
+    var count = 0;
+    var lastx = -1;
+    var lastw = 0;
+    var keys = Array();
+    for (k in matches) {
+        if (matches.hasOwnProperty(k))
+            keys.push(k);
+    }
+    // sort the matched frames by their x location
+    // ascending, then width descending
+    keys.sort(function(a, b){
+        return a - b;
+    });
+    // Step through frames saving only the biggest bottom-up frames
+    // thanks to the sort order. This relies on the tree property
+    // where children are always smaller than their parents.
+    for (var k in keys) {
+        var x = parseInt(keys[k]);
+        var w = matches[keys[k]];
+        if (x >= lastx + lastw) {
+            count += w;
+            lastx = x;
+            lastw = w;
+        }
+    }
+    // display matched percent
+    matchedtxt.classList.remove("hide");
+    var pct = 100 * count / maxwidth;
+    if (pct != 100) pct = pct.toFixed(1);
+    matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+}
+function format_percent(n) {
+    return n.toFixed(4) + "%";
+}
+]]></script><rect x="0" y="0" width="100%" height="874" fill="url(#background)"/><text id="title" fill="rgb(0,0,0)" x="50.0000%" y="24.00">py-spy record --pid 50640 --duration 60 --rate 100 --output gateway_cpu.svg</text><text id="details" fill="rgb(0,0,0)" x="10" y="40.00"> </text><text id="unzoom" class="hide" fill="rgb(0,0,0)" x="10" y="24.00">Reset Zoom</text><text id="search" fill="rgb(0,0,0)" x="1190" y="24.00">Search</text><text id="matched" fill="rgb(0,0,0)" x="1190" y="863.00"> </text><svg id="frames" x="10" width="1180" total_samples="77987"><g><title>_worker (concurrent/futures/thread.py:116) (70,340 samples, 90.19%)</title><rect x="0.0038%" y="116" width="90.1945%" height="15" fill="rgb(227,0,7)" fg:x="3" fg:w="70340"/><text x="0.2538%" y="126.50">_worker (concurrent/futures/thread.py:116)</text></g><g><title>closing.__exit__ (contextlib.py:364) (150 samples, 0.19%)</title><rect x="90.3792%" y="196" width="0.1923%" height="15" fill="rgb(217,0,24)" fg:x="70484" fg:w="150"/><text x="90.6292%" y="206.50"></text></g><g><title>insert_record (storage.py:106) (291 samples, 0.37%)</title><rect x="90.2061%" y="180" width="0.3731%" height="15" fill="rgb(221,193,54)" fg:x="70349" fg:w="291"/><text x="90.4561%" y="190.50"></text></g><g><title>insert_record (storage.py:107) (108 samples, 0.14%)</title><rect x="90.5792%" y="180" width="0.1385%" height="15" fill="rgb(248,212,6)" fg:x="70640" fg:w="108"/><text x="90.8292%" y="190.50"></text></g><g><title>RequestTiming.insert (request_timing.py:42) (887 samples, 1.14%)</title><rect x="90.2061%" y="164" width="1.1374%" height="15" fill="rgb(208,68,35)" fg:x="70349" fg:w="887"/><text x="90.4561%" y="174.50"></text></g><g><title>insert_record (storage.py:108) (488 samples, 0.63%)</title><rect x="90.7177%" y="180" width="0.6257%" height="15" fill="rgb(232,128,0)" fg:x="70748" fg:w="488"/><text x="90.9677%" y="190.50"></text></g><g><title>TokenizersBackend._encode_plus (transformers/tokenization_utils_tokenizers.py:1099) (660 samples, 0.85%)</title><rect x="91.4281%" y="212" width="0.8463%" height="15" fill="rgb(207,160,47)" fg:x="71302" fg:w="660"/><text x="91.6781%" y="222.50"></text></g><g><title>PreTrainedTokenizerBase.apply_chat_template (transformers/tokenization_utils_base.py:3201) (683 samples, 0.88%)</title><rect x="91.4204%" y="180" width="0.8758%" height="15" fill="rgb(228,23,34)" fg:x="71296" fg:w="683"/><text x="91.6704%" y="190.50"></text></g><g><title>PreTrainedTokenizerBase.__call__ (transformers/tokenization_utils_base.py:2557) (680 samples, 0.87%)</title><rect x="91.4242%" y="196" width="0.8719%" height="15" fill="rgb(218,30,26)" fg:x="71299" fg:w="680"/><text x="91.6742%" y="206.50"></text></g><g><title>_WorkItem.run (concurrent/futures/thread.py:86) (1,633 samples, 2.09%)</title><rect x="90.2035%" y="132" width="2.0939%" height="15" fill="rgb(220,122,19)" fg:x="70347" fg:w="1633"/><text x="90.4535%" y="142.50">_..</text></g><g><title>WorkerContext.run (concurrent/futures/thread.py:73) (1,633 samples, 2.09%)</title><rect x="90.2035%" y="148" width="2.0939%" height="15" fill="rgb(250,228,42)" fg:x="70347" fg:w="1633"/><text x="90.4535%" y="158.50">W..</text></g><g><title>count_prompt_tokens (tokenizer_utils.py:15) (744 samples, 0.95%)</title><rect x="91.3434%" y="164" width="0.9540%" height="15" fill="rgb(240,193,28)" fg:x="71236" fg:w="744"/><text x="91.5934%" y="174.50"></text></g><g><title>Thread._bootstrap (threading.py:1044) (71,988 samples, 92.31%)</title><rect x="0.0000%" y="68" width="92.3077%" height="15" fill="rgb(216,20,37)" fg:x="0" fg:w="71988"/><text x="0.2500%" y="78.50">Thread._bootstrap (threading.py:1044)</text></g><g><title>Thread._bootstrap_inner (threading.py:1082) (71,988 samples, 92.31%)</title><rect x="0.0000%" y="84" width="92.3077%" height="15" fill="rgb(206,188,39)" fg:x="0" fg:w="71988"/><text x="0.2500%" y="94.50">Thread._bootstrap_inner (threading.py:1082)</text></g><g><title>Thread.run (threading.py:1024) (71,988 samples, 92.31%)</title><rect x="0.0000%" y="100" width="92.3077%" height="15" fill="rgb(217,207,13)" fg:x="0" fg:w="71988"/><text x="0.2500%" y="110.50">Thread.run (threading.py:1024)</text></g><g><title>_worker (concurrent/futures/thread.py:119) (1,645 samples, 2.11%)</title><rect x="90.1984%" y="116" width="2.1093%" height="15" fill="rgb(231,73,38)" fg:x="70343" fg:w="1645"/><text x="90.4484%" y="126.50">_..</text></g><g><title>_SocketProvider.extra_attributes (anyio/abc/_sockets.py:145) (95 samples, 0.12%)</title><rect x="93.0219%" y="772" width="0.1218%" height="15" fill="rgb(225,20,46)" fg:x="72545" fg:w="95"/><text x="93.2719%" y="782.50"></text></g><g><title>_SocketProvider.extra_attributes (anyio/abc/_sockets.py:164) (90 samples, 0.12%)</title><rect x="93.2784%" y="772" width="0.1154%" height="15" fill="rgb(210,31,41)" fg:x="72745" fg:w="90"/><text x="93.5284%" y="782.50"></text></g><g><title>TypedAttributeProvider.extra (anyio/_core/_typedattr.py:83) (382 samples, 0.49%)</title><rect x="92.9501%" y="756" width="0.4898%" height="15" fill="rgb(221,200,47)" fg:x="72489" fg:w="382"/><text x="93.2001%" y="766.50"></text></g><g><title>AnyIOStream.get_extra_info (httpcore/_backends/anyio.py:92) (452 samples, 0.58%)</title><rect x="92.9142%" y="740" width="0.5796%" height="15" fill="rgb(226,26,5)" fg:x="72461" fg:w="452"/><text x="93.1642%" y="750.50"></text></g><g><title>AsyncHTTP11Connection.has_expired (httpcore/_async/http11.py:283) (2,662 samples, 3.41%)</title><rect x="92.8975%" y="724" width="3.4134%" height="15" fill="rgb(249,33,26)" fg:x="72448" fg:w="2662"/><text x="93.1475%" y="734.50">Asy..</text></g><g><title>AnyIOStream.get_extra_info (httpcore/_backends/anyio.py:93) (2,197 samples, 2.82%)</title><rect x="93.4938%" y="740" width="2.8171%" height="15" fill="rgb(235,183,28)" fg:x="72913" fg:w="2197"/><text x="93.7438%" y="750.50">An..</text></g><g><title>is_socket_readable (httpcore/_utils.py:37) (2,151 samples, 2.76%)</title><rect x="93.5528%" y="756" width="2.7582%" height="15" fill="rgb(221,5,38)" fg:x="72959" fg:w="2151"/><text x="93.8028%" y="766.50">is..</text></g><g><title>AsyncConnectionPool._assign_requests_to_connections (httpcore/_async/connection_pool.py:288) (2,717 samples, 3.48%)</title><rect x="92.8296%" y="692" width="3.4839%" height="15" fill="rgb(247,18,42)" fg:x="72395" fg:w="2717"/><text x="93.0796%" y="702.50">Asy..</text></g><g><title>AsyncHTTPConnection.has_expired (httpcore/_async/connection.py:190) (2,708 samples, 3.47%)</title><rect x="92.8411%" y="708" width="3.4724%" height="15" fill="rgb(241,131,45)" fg:x="72404" fg:w="2708"/><text x="93.0911%" y="718.50">Asy..</text></g><g><title>AsyncConnectionPool._assign_requests_to_connections (httpcore/_async/connection_pool.py:294) (900 samples, 1.15%)</title><rect x="96.3302%" y="692" width="1.1540%" height="15" fill="rgb(249,31,29)" fg:x="75125" fg:w="900"/><text x="96.5802%" y="702.50"></text></g><g><title>AsyncHTTPConnection.is_idle (httpcore/_async/connection.py:195) (537 samples, 0.69%)</title><rect x="96.7956%" y="708" width="0.6886%" height="15" fill="rgb(225,111,53)" fg:x="75488" fg:w="537"/><text x="97.0456%" y="718.50"></text></g><g><title>AsyncHTTP11Connection.is_idle (httpcore/_async/http11.py:289) (321 samples, 0.41%)</title><rect x="97.0726%" y="724" width="0.4116%" height="15" fill="rgb(238,160,17)" fg:x="75704" fg:w="321"/><text x="97.3226%" y="734.50"></text></g><g><title>PathFinder.find_spec (&lt;frozen importlib._bootstrap_external&gt;:1292) (154 samples, 0.20%)</title><rect x="97.6765%" y="820" width="0.1975%" height="15" fill="rgb(214,148,48)" fg:x="76175" fg:w="154"/><text x="97.9265%" y="830.50"></text></g><g><title>PathFinder._get_spec (&lt;frozen importlib._bootstrap_external&gt;:1266) (88 samples, 0.11%)</title><rect x="97.7612%" y="836" width="0.1128%" height="15" fill="rgb(232,36,49)" fg:x="76241" fg:w="88"/><text x="98.0112%" y="846.50"></text></g><g><title>_find_spec (&lt;frozen importlib._bootstrap&gt;:1267) (159 samples, 0.20%)</title><rect x="97.6727%" y="804" width="0.2039%" height="15" fill="rgb(209,103,24)" fg:x="76172" fg:w="159"/><text x="97.9227%" y="814.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:1333) (170 samples, 0.22%)</title><rect x="97.6599%" y="788" width="0.2180%" height="15" fill="rgb(229,88,8)" fg:x="76162" fg:w="170"/><text x="97.9099%" y="798.50"></text></g><g><title>current_async_library (httpcore/_synchronization.py:26) (204 samples, 0.26%)</title><rect x="97.6214%" y="756" width="0.2616%" height="15" fill="rgb(213,181,19)" fg:x="76132" fg:w="204"/><text x="97.8714%" y="766.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1371) (174 samples, 0.22%)</title><rect x="97.6599%" y="772" width="0.2231%" height="15" fill="rgb(254,191,54)" fg:x="76162" fg:w="174"/><text x="97.9099%" y="782.50"></text></g><g><title>AsyncEvent.setup (httpcore/_synchronization.py:122) (206 samples, 0.26%)</title><rect x="97.6214%" y="740" width="0.2641%" height="15" fill="rgb(241,83,37)" fg:x="76132" fg:w="206"/><text x="97.8714%" y="750.50"></text></g><g><title>AsyncEvent.set (httpcore/_synchronization.py:130) (215 samples, 0.28%)</title><rect x="97.6214%" y="724" width="0.2757%" height="15" fill="rgb(233,36,39)" fg:x="76132" fg:w="215"/><text x="97.8714%" y="734.50"></text></g><g><title>AsyncConnectionPool._assign_requests_to_connections (httpcore/_async/connection_pool.py:323) (219 samples, 0.28%)</title><rect x="97.6201%" y="692" width="0.2808%" height="15" fill="rgb(226,3,54)" fg:x="76131" fg:w="219"/><text x="97.8701%" y="702.50"></text></g><g><title>AsyncPoolRequest.assign_to_connection (httpcore/_async/connection_pool.py:25) (218 samples, 0.28%)</title><rect x="97.6214%" y="708" width="0.2795%" height="15" fill="rgb(245,192,40)" fg:x="76132" fg:w="218"/><text x="97.8714%" y="718.50"></text></g><g><title>AsyncConnectionPool.handle_async_request (httpcore/_async/connection_pool.py:228) (3,994 samples, 5.12%)</title><rect x="92.7821%" y="676" width="5.1214%" height="15" fill="rgb(238,167,29)" fg:x="72358" fg:w="3994"/><text x="93.0321%" y="686.50">AsyncC..</text></g><g><title>PathFinder._get_spec (&lt;frozen importlib._bootstrap_external&gt;:1266) (96 samples, 0.12%)</title><rect x="98.0151%" y="820" width="0.1231%" height="15" fill="rgb(232,182,51)" fg:x="76439" fg:w="96"/><text x="98.2651%" y="830.50"></text></g><g><title>PathFinder.find_spec (&lt;frozen importlib._bootstrap_external&gt;:1292) (138 samples, 0.18%)</title><rect x="97.9625%" y="804" width="0.1770%" height="15" fill="rgb(231,60,39)" fg:x="76398" fg:w="138"/><text x="98.2125%" y="814.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:1333) (149 samples, 0.19%)</title><rect x="97.9509%" y="772" width="0.1911%" height="15" fill="rgb(208,69,12)" fg:x="76389" fg:w="149"/><text x="98.2009%" y="782.50"></text></g><g><title>_find_spec (&lt;frozen importlib._bootstrap&gt;:1267) (145 samples, 0.19%)</title><rect x="97.9561%" y="788" width="0.1859%" height="15" fill="rgb(235,93,37)" fg:x="76393" fg:w="145"/><text x="98.2061%" y="798.50"></text></g><g><title>current_async_library (httpcore/_synchronization.py:26) (179 samples, 0.23%)</title><rect x="97.9227%" y="740" width="0.2295%" height="15" fill="rgb(213,116,39)" fg:x="76367" fg:w="179"/><text x="98.1727%" y="750.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1371) (160 samples, 0.21%)</title><rect x="97.9471%" y="756" width="0.2052%" height="15" fill="rgb(222,207,29)" fg:x="76386" fg:w="160"/><text x="98.1971%" y="766.50"></text></g><g><title>AsyncShieldCancellation.__init__ (httpcore/_synchronization.py:203) (180 samples, 0.23%)</title><rect x="97.9227%" y="724" width="0.2308%" height="15" fill="rgb(206,96,30)" fg:x="76367" fg:w="180"/><text x="98.1727%" y="734.50"></text></g><g><title>AsyncConnectionPool.handle_async_request (httpcore/_async/connection_pool.py:229) (201 samples, 0.26%)</title><rect x="97.9035%" y="676" width="0.2577%" height="15" fill="rgb(218,138,4)" fg:x="76352" fg:w="201"/><text x="98.1535%" y="686.50"></text></g><g><title>AsyncConnectionPool._close_connections (httpcore/_async/connection_pool.py:343) (200 samples, 0.26%)</title><rect x="97.9048%" y="692" width="0.2565%" height="15" fill="rgb(250,191,14)" fg:x="76353" fg:w="200"/><text x="98.1548%" y="702.50"></text></g><g><title>__init__ (__init__) (186 samples, 0.24%)</title><rect x="97.9227%" y="708" width="0.2385%" height="15" fill="rgb(239,60,40)" fg:x="76367" fg:w="186"/><text x="98.1727%" y="718.50"></text></g><g><title>AsyncHTTPConnection.handle_async_request (httpcore/_async/connection.py:103) (91 samples, 0.12%)</title><rect x="98.1638%" y="692" width="0.1167%" height="15" fill="rgb(206,27,48)" fg:x="76555" fg:w="91"/><text x="98.4138%" y="702.50"></text></g><g><title>AsyncConnectionPool.handle_async_request (httpcore/_async/connection_pool.py:236) (119 samples, 0.15%)</title><rect x="98.1638%" y="676" width="0.1526%" height="15" fill="rgb(225,35,8)" fg:x="76555" fg:w="119"/><text x="98.4138%" y="686.50"></text></g><g><title>AsyncHTTPTransport.handle_async_request (httpx/_transports/default.py:394) (4,326 samples, 5.55%)</title><rect x="92.7783%" y="660" width="5.5471%" height="15" fill="rgb(250,213,24)" fg:x="72355" fg:w="4326"/><text x="93.0283%" y="670.50">AsyncHT..</text></g><g><title>AsyncClient._send_single_request (httpx/_client.py:1730) (4,337 samples, 5.56%)</title><rect x="92.7744%" y="644" width="5.5612%" height="15" fill="rgb(247,123,22)" fg:x="72352" fg:w="4337"/><text x="93.0244%" y="654.50">AsyncCl..</text></g><g><title>AsyncClient._send_handling_redirects (httpx/_client.py:1694) (4,348 samples, 5.58%)</title><rect x="92.7719%" y="628" width="5.5753%" height="15" fill="rgb(231,138,38)" fg:x="72350" fg:w="4348"/><text x="93.0219%" y="638.50">AsyncCl..</text></g><g><title>AsyncClient._send_handling_auth (httpx/_client.py:1657) (4,349 samples, 5.58%)</title><rect x="92.7719%" y="612" width="5.5766%" height="15" fill="rgb(231,145,46)" fg:x="72350" fg:w="4349"/><text x="93.0219%" y="622.50">AsyncCl..</text></g><g><title>proxy (gateway.py:522) (4,356 samples, 5.59%)</title><rect x="92.7642%" y="580" width="5.5855%" height="15" fill="rgb(251,118,11)" fg:x="72344" fg:w="4356"/><text x="93.0142%" y="590.50">proxy (..</text></g><g><title>AsyncClient.send (httpx/_client.py:1629) (4,353 samples, 5.58%)</title><rect x="92.7680%" y="596" width="5.5817%" height="15" fill="rgb(217,147,25)" fg:x="72347" fg:w="4353"/><text x="93.0180%" y="606.50">AsyncCl..</text></g><g><title>request_response.&lt;locals&gt;.app.&lt;locals&gt;.app (fastapi/routing.py:165) (4,457 samples, 5.72%)</title><rect x="92.6411%" y="532" width="5.7151%" height="15" fill="rgb(247,81,37)" fg:x="72248" fg:w="4457"/><text x="92.8911%" y="542.50">request..</text></g><g><title>get_request_handler.&lt;locals&gt;.app (fastapi/routing.py:769) (4,439 samples, 5.69%)</title><rect x="92.6642%" y="548" width="5.6920%" height="15" fill="rgb(209,12,38)" fg:x="72266" fg:w="4439"/><text x="92.9142%" y="558.50">get_req..</text></g><g><title>run_endpoint_function (fastapi/routing.py:388) (4,436 samples, 5.69%)</title><rect x="92.6680%" y="564" width="5.6881%" height="15" fill="rgb(227,1,9)" fg:x="72269" fg:w="4436"/><text x="92.9180%" y="574.50">run_end..</text></g><g><title>RequestLifecycleMiddleware.__call__ (gateway.py:158) (4,495 samples, 5.76%)</title><rect x="92.6077%" y="372" width="5.7638%" height="15" fill="rgb(248,47,43)" fg:x="72222" fg:w="4495"/><text x="92.8577%" y="382.50">Request..</text></g><g><title>ExceptionMiddleware.__call__ (starlette/middleware/exceptions.py:63) (4,492 samples, 5.76%)</title><rect x="92.6116%" y="388" width="5.7599%" height="15" fill="rgb(221,10,30)" fg:x="72225" fg:w="4492"/><text x="92.8616%" y="398.50">Excepti..</text></g><g><title>wrap_app_handling_exceptions.&lt;locals&gt;.wrapped_app (starlette/_exception_handler.py:42) (4,487 samples, 5.75%)</title><rect x="92.6180%" y="404" width="5.7535%" height="15" fill="rgb(210,229,1)" fg:x="72230" fg:w="4487"/><text x="92.8680%" y="414.50">wrap_ap..</text></g><g><title>AsyncExitStackMiddleware.__call__ (fastapi/middleware/asyncexitstack.py:18) (4,486 samples, 5.75%)</title><rect x="92.6193%" y="420" width="5.7522%" height="15" fill="rgb(222,148,37)" fg:x="72231" fg:w="4486"/><text x="92.8693%" y="430.50">AsyncEx..</text></g><g><title>Router.__call__ (starlette/routing.py:683) (4,486 samples, 5.75%)</title><rect x="92.6193%" y="436" width="5.7522%" height="15" fill="rgb(234,67,33)" fg:x="72231" fg:w="4486"/><text x="92.8693%" y="446.50">Router...</text></g><g><title>APIRouter.app (fastapi/routing.py:2965) (4,483 samples, 5.75%)</title><rect x="92.6231%" y="452" width="5.7484%" height="15" fill="rgb(247,98,35)" fg:x="72234" fg:w="4483"/><text x="92.8731%" y="462.50">APIRout..</text></g><g><title>APIRoute.handle (fastapi/routing.py:1381) (4,483 samples, 5.75%)</title><rect x="92.6231%" y="468" width="5.7484%" height="15" fill="rgb(247,138,52)" fg:x="72234" fg:w="4483"/><text x="92.8731%" y="478.50">APIRout..</text></g><g><title>Route.handle (starlette/routing.py:289) (4,482 samples, 5.75%)</title><rect x="92.6244%" y="484" width="5.7471%" height="15" fill="rgb(213,79,30)" fg:x="72235" fg:w="4482"/><text x="92.8744%" y="494.50">Route.h..</text></g><g><title>request_response.&lt;locals&gt;.app (fastapi/routing.py:179) (4,479 samples, 5.74%)</title><rect x="92.6283%" y="500" width="5.7433%" height="15" fill="rgb(246,177,23)" fg:x="72238" fg:w="4479"/><text x="92.8783%" y="510.50">request..</text></g><g><title>wrap_app_handling_exceptions.&lt;locals&gt;.wrapped_app (starlette/_exception_handler.py:42) (4,476 samples, 5.74%)</title><rect x="92.6321%" y="516" width="5.7394%" height="15" fill="rgb(230,62,27)" fg:x="72241" fg:w="4476"/><text x="92.8821%" y="526.50">wrap_ap..</text></g><g><title>RequestResponseCycle.run_asgi (uvicorn/protocols/http/httptools_impl.py:427) (4,538 samples, 5.82%)</title><rect x="92.5718%" y="260" width="5.8189%" height="15" fill="rgb(216,154,8)" fg:x="72194" fg:w="4538"/><text x="92.8218%" y="270.50">Request..</text></g><g><title>ProxyHeadersMiddleware.__call__ (uvicorn/middleware/proxy_headers.py:63) (4,534 samples, 5.81%)</title><rect x="92.5770%" y="276" width="5.8138%" height="15" fill="rgb(244,35,45)" fg:x="72198" fg:w="4534"/><text x="92.8270%" y="286.50">ProxyHe..</text></g><g><title>FastAPI.__call__ (fastapi/applications.py:1221) (4,531 samples, 5.81%)</title><rect x="92.5808%" y="292" width="5.8099%" height="15" fill="rgb(251,115,12)" fg:x="72201" fg:w="4531"/><text x="92.8308%" y="302.50">FastAPI..</text></g><g><title>Starlette.__call__ (starlette/applications.py:96) (4,530 samples, 5.81%)</title><rect x="92.5821%" y="308" width="5.8087%" height="15" fill="rgb(240,54,50)" fg:x="72202" fg:w="4530"/><text x="92.8321%" y="318.50">Starlet..</text></g><g><title>ServerErrorMiddleware.__call__ (starlette/middleware/errors.py:164) (4,529 samples, 5.81%)</title><rect x="92.5834%" y="324" width="5.8074%" height="15" fill="rgb(233,84,52)" fg:x="72203" fg:w="4529"/><text x="92.8334%" y="334.50">ServerE..</text></g><g><title>ExceptionTelemetryMiddleware.__call__ (fastapi/telemetry/_asgi.py:164) (4,528 samples, 5.81%)</title><rect x="92.5847%" y="340" width="5.8061%" height="15" fill="rgb(207,117,47)" fg:x="72204" fg:w="4528"/><text x="92.8347%" y="350.50">Excepti..</text></g><g><title>AppBodyLimitMiddleware.__call__ (fastapi/_body_limit.py:80) (4,528 samples, 5.81%)</title><rect x="92.5847%" y="356" width="5.8061%" height="15" fill="rgb(249,43,39)" fg:x="72204" fg:w="4528"/><text x="92.8347%" y="366.50">AppBody..</text></g><g><title>stream_upstream (gateway.py:321) (89 samples, 0.11%)</title><rect x="98.4536%" y="324" width="0.1141%" height="15" fill="rgb(209,38,44)" fg:x="76781" fg:w="89"/><text x="98.7036%" y="334.50"></text></g><g><title>AsyncHTTP11Connection._receive_event (httpcore/_async/http11.py:214) (98 samples, 0.13%)</title><rect x="98.6664%" y="452" width="0.1257%" height="15" fill="rgb(236,212,23)" fg:x="76947" fg:w="98"/><text x="98.9164%" y="462.50"></text></g><g><title>AsyncHTTP11Connection._receive_response_body (httpcore/_async/http11.py:203) (211 samples, 0.27%)</title><rect x="98.6216%" y="436" width="0.2706%" height="15" fill="rgb(242,79,21)" fg:x="76912" fg:w="211"/><text x="98.8716%" y="446.50"></text></g><g><title>HTTP11ConnectionByteStream.__aiter__ (httpcore/_async/http11.py:334) (221 samples, 0.28%)</title><rect x="98.6113%" y="420" width="0.2834%" height="15" fill="rgb(211,96,35)" fg:x="76904" fg:w="221"/><text x="98.8613%" y="430.50"></text></g><g><title>BoundAsyncStream.__aiter__ (httpx/_client.py:176) (242 samples, 0.31%)</title><rect x="98.5857%" y="372" width="0.3103%" height="15" fill="rgb(253,215,40)" fg:x="76884" fg:w="242"/><text x="98.8357%" y="382.50"></text></g><g><title>AsyncResponseStream.__aiter__ (httpx/_transports/default.py:271) (236 samples, 0.30%)</title><rect x="98.5934%" y="388" width="0.3026%" height="15" fill="rgb(211,81,21)" fg:x="76890" fg:w="236"/><text x="98.8434%" y="398.50"></text></g><g><title>PoolByteStream.__aiter__ (httpcore/_async/connection_pool.py:403) (229 samples, 0.29%)</title><rect x="98.6023%" y="404" width="0.2936%" height="15" fill="rgb(208,190,38)" fg:x="76897" fg:w="229"/><text x="98.8523%" y="414.50"></text></g><g><title>Response.aiter_raw (httpx/_models.py:1055) (245 samples, 0.31%)</title><rect x="98.5831%" y="356" width="0.3142%" height="15" fill="rgb(235,213,38)" fg:x="76882" fg:w="245"/><text x="98.8331%" y="366.50"></text></g><g><title>Response.aiter_bytes (httpx/_models.py:997) (251 samples, 0.32%)</title><rect x="98.5805%" y="340" width="0.3218%" height="15" fill="rgb(237,122,38)" fg:x="76880" fg:w="251"/><text x="98.8305%" y="350.50"></text></g><g><title>stream_upstream (gateway.py:322) (264 samples, 0.34%)</title><rect x="98.5677%" y="324" width="0.3385%" height="15" fill="rgb(244,218,35)" fg:x="76870" fg:w="264"/><text x="98.8177%" y="334.50"></text></g><g><title>SSEParser._parse (gateway.py:247) (85 samples, 0.11%)</title><rect x="99.0152%" y="356" width="0.1090%" height="15" fill="rgb(240,68,47)" fg:x="77219" fg:w="85"/><text x="99.2652%" y="366.50"></text></g><g><title>SSEParser.frames (gateway.py:269) (93 samples, 0.12%)</title><rect x="99.0062%" y="340" width="0.1193%" height="15" fill="rgb(210,16,53)" fg:x="77212" fg:w="93"/><text x="99.2562%" y="350.50"></text></g><g><title>stream_upstream (gateway.py:327) (174 samples, 0.22%)</title><rect x="98.9062%" y="324" width="0.2231%" height="15" fill="rgb(235,124,12)" fg:x="77134" fg:w="174"/><text x="99.1562%" y="334.50"></text></g><g><title>AsyncConnectionPool._assign_requests_to_connections (httpcore/_async/connection_pool.py:288) (300 samples, 0.38%)</title><rect x="99.2678%" y="452" width="0.3847%" height="15" fill="rgb(224,169,11)" fg:x="77416" fg:w="300"/><text x="99.5178%" y="462.50"></text></g><g><title>AsyncHTTPConnection.has_expired (httpcore/_async/connection.py:190) (300 samples, 0.38%)</title><rect x="99.2678%" y="468" width="0.3847%" height="15" fill="rgb(250,166,2)" fg:x="77416" fg:w="300"/><text x="99.5178%" y="478.50"></text></g><g><title>AsyncHTTP11Connection.has_expired (httpcore/_async/http11.py:283) (298 samples, 0.38%)</title><rect x="99.2704%" y="484" width="0.3821%" height="15" fill="rgb(242,216,29)" fg:x="77418" fg:w="298"/><text x="99.5204%" y="494.50"></text></g><g><title>AnyIOStream.get_extra_info (httpcore/_backends/anyio.py:93) (258 samples, 0.33%)</title><rect x="99.3217%" y="500" width="0.3308%" height="15" fill="rgb(230,116,27)" fg:x="77458" fg:w="258"/><text x="99.5717%" y="510.50"></text></g><g><title>is_socket_readable (httpcore/_utils.py:37) (253 samples, 0.32%)</title><rect x="99.3281%" y="516" width="0.3244%" height="15" fill="rgb(228,99,48)" fg:x="77463" fg:w="253"/><text x="99.5781%" y="526.50"></text></g><g><title>AsyncConnectionPool._assign_requests_to_connections (httpcore/_async/connection_pool.py:294) (116 samples, 0.15%)</title><rect x="99.6564%" y="452" width="0.1487%" height="15" fill="rgb(253,11,6)" fg:x="77719" fg:w="116"/><text x="99.9064%" y="462.50"></text></g><g><title>PoolByteStream.aclose (httpcore/_async/connection_pool.py:418) (423 samples, 0.54%)</title><rect x="99.2640%" y="436" width="0.5424%" height="15" fill="rgb(247,143,39)" fg:x="77413" fg:w="423"/><text x="99.5140%" y="446.50"></text></g><g><title>StreamingResponse.stream_response (starlette/responses.py:255) (1,081 samples, 1.39%)</title><rect x="98.4485%" y="308" width="1.3861%" height="15" fill="rgb(236,97,10)" fg:x="76777" fg:w="1081"/><text x="98.6985%" y="318.50"></text></g><g><title>stream_upstream (gateway.py:343) (506 samples, 0.65%)</title><rect x="99.1858%" y="324" width="0.6488%" height="15" fill="rgb(233,208,19)" fg:x="77352" fg:w="506"/><text x="99.4358%" y="334.50"></text></g><g><title>drain_upstream (gateway.py:298) (499 samples, 0.64%)</title><rect x="99.1947%" y="340" width="0.6399%" height="15" fill="rgb(216,164,2)" fg:x="77359" fg:w="499"/><text x="99.4447%" y="350.50"></text></g><g><title>Response.aiter_bytes (httpx/_models.py:997) (497 samples, 0.64%)</title><rect x="99.1973%" y="356" width="0.6373%" height="15" fill="rgb(220,129,5)" fg:x="77361" fg:w="497"/><text x="99.4473%" y="366.50"></text></g><g><title>Response.aiter_raw (httpx/_models.py:1063) (487 samples, 0.62%)</title><rect x="99.2101%" y="372" width="0.6245%" height="15" fill="rgb(242,17,10)" fg:x="77371" fg:w="487"/><text x="99.4601%" y="382.50"></text></g><g><title>Response.aclose (httpx/_models.py:1076) (485 samples, 0.62%)</title><rect x="99.2127%" y="388" width="0.6219%" height="15" fill="rgb(242,107,0)" fg:x="77373" fg:w="485"/><text x="99.4627%" y="398.50"></text></g><g><title>BoundAsyncStream.aclose (httpx/_client.py:182) (483 samples, 0.62%)</title><rect x="99.2153%" y="404" width="0.6193%" height="15" fill="rgb(251,28,31)" fg:x="77375" fg:w="483"/><text x="99.4653%" y="414.50"></text></g><g><title>AsyncResponseStream.aclose (httpx/_transports/default.py:276) (483 samples, 0.62%)</title><rect x="99.2153%" y="420" width="0.6193%" height="15" fill="rgb(233,223,10)" fg:x="77375" fg:w="483"/><text x="99.4653%" y="430.50"></text></g><g><title>RequestLifecycleMiddleware.__call__.&lt;locals&gt;.wrapped_send (gateway.py:147) (90 samples, 0.12%)</title><rect x="99.8564%" y="356" width="0.1154%" height="15" fill="rgb(215,21,27)" fg:x="77875" fg:w="90"/><text x="100.1064%" y="366.50"></text></g><g><title>ServerErrorMiddleware.__call__.&lt;locals&gt;._send (starlette/middleware/errors.py:161) (87 samples, 0.11%)</title><rect x="99.8602%" y="372" width="0.1116%" height="15" fill="rgb(232,23,21)" fg:x="77878" fg:w="87"/><text x="100.1102%" y="382.50"></text></g><g><title>StreamingResponse.stream_response (starlette/responses.py:258) (103 samples, 0.13%)</title><rect x="99.8410%" y="308" width="0.1321%" height="15" fill="rgb(244,5,23)" fg:x="77863" fg:w="103"/><text x="100.0910%" y="318.50"></text></g><g><title>wrap_app_handling_exceptions.&lt;locals&gt;.wrapped_app.&lt;locals&gt;.sender (starlette/_exception_handler.py:39) (98 samples, 0.13%)</title><rect x="99.8474%" y="324" width="0.1257%" height="15" fill="rgb(226,81,46)" fg:x="77868" fg:w="98"/><text x="100.0974%" y="334.50"></text></g><g><title>wrap_app_handling_exceptions.&lt;locals&gt;.wrapped_app.&lt;locals&gt;.sender (starlette/_exception_handler.py:39) (97 samples, 0.12%)</title><rect x="99.8487%" y="340" width="0.1244%" height="15" fill="rgb(247,70,30)" fg:x="77869" fg:w="97"/><text x="100.0987%" y="350.50"></text></g><g><title>StreamingResponse.__call__.&lt;locals&gt;.wrap (starlette/responses.py:281) (1,232 samples, 1.58%)</title><rect x="98.4010%" y="276" width="1.5798%" height="15" fill="rgb(212,68,19)" fg:x="76740" fg:w="1232"/><text x="98.6510%" y="286.50"></text></g><g><title>QueueStreamingResponse.stream_response (streaming_response.py:8) (1,229 samples, 1.58%)</title><rect x="98.4049%" y="292" width="1.5759%" height="15" fill="rgb(240,187,13)" fg:x="76743" fg:w="1229"/><text x="98.6549%" y="302.50"></text></g><g><title>TaskHandle._run_coro (anyio/_core/_tasks.py:327) (1,244 samples, 1.60%)</title><rect x="98.3997%" y="260" width="1.5951%" height="15" fill="rgb(223,113,26)" fg:x="76739" fg:w="1244"/><text x="98.6497%" y="270.50"></text></g><g><title>all (77,987 samples, 100%)</title><rect x="0.0000%" y="52" width="100.0000%" height="15" fill="rgb(206,192,2)" fg:x="0" fg:w="77987"/><text x="0.2500%" y="62.50"></text></g><g><title>_run_module_as_main (&lt;frozen runpy&gt;:203) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="68" width="7.6923%" height="15" fill="rgb(241,108,4)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="78.50">_run_module..</text></g><g><title>_run_code (&lt;frozen runpy&gt;:88) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="84" width="7.6923%" height="15" fill="rgb(247,173,49)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="94.50">_run_code (..</text></g><g><title>&lt;module&gt; (uvicorn/__main__.py:4) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="100" width="7.6923%" height="15" fill="rgb(224,114,35)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="110.50">&lt;module&gt; (u..</text></g><g><title>Command.__call__ (click/core.py:1653) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="116" width="7.6923%" height="15" fill="rgb(245,159,27)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="126.50">Command.__c..</text></g><g><title>Command.main (click/core.py:1560) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="132" width="7.6923%" height="15" fill="rgb(245,172,44)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="142.50">Command.mai..</text></g><g><title>Command.invoke (click/core.py:1414) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="148" width="7.6923%" height="15" fill="rgb(236,23,11)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="158.50">Command.inv..</text></g><g><title>Context.invoke (click/core.py:911) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="164" width="7.6923%" height="15" fill="rgb(205,117,38)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="174.50">Context.inv..</text></g><g><title>main (uvicorn/main.py:468) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="180" width="7.6923%" height="15" fill="rgb(237,72,25)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="190.50">main (uvico..</text></g><g><title>run (uvicorn/main.py:655) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="196" width="7.6923%" height="15" fill="rgb(244,70,9)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="206.50">run (uvicor..</text></g><g><title>Server.run (uvicorn/server.py:86) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="212" width="7.6923%" height="15" fill="rgb(217,125,39)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="222.50">Server.run ..</text></g><g><title>run (asyncio/runners.py:205) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="228" width="7.6923%" height="15" fill="rgb(235,36,10)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="238.50">run (asynci..</text></g><g><title>Runner.run (asyncio/runners.py:128) (5,999 samples, 7.69%)</title><rect x="92.3077%" y="244" width="7.6923%" height="15" fill="rgb(251,123,47)" fg:x="71988" fg:w="5999"/><text x="92.5577%" y="254.50">Runner.run ..</text></g></svg></svg>

@@ -77,11 +77,62 @@ ITL 衡量的是相邻输出的间隔，网关给每个事件增加的固定开�
 
 计算口径：吞吐量 = 1000 ÷ 正式压测时长；每请求 CPU = 平均 CPU 使用率 ÷ 吞吐量。CPU 只统计完整落在压测窗口内的采样，因此每请求 CPU 是估算值。连接阶段的数据来自临时挂在 httpcore 内部接口上的探针，该探针已从代码中移除。
 
-## 5. 下一步
+## 5. 对网关做 CPU profiling
 
-1. 在并发 70–80 下对网关做 CPU profiling，找出热点函数。
-2. 阅读热点代码，解释开销为什么随并发增长。
-3. 只改动一个相关因素，对比优化前后的吞吐量和 TTFT。
+在并发 70 下，对网关用 py-spy 做 CPU profiling，
+
+```
+sudo py-spy record \
+    --pid 50640 \
+    --duration 60 \
+    --rate 100 \
+    --output gateway_cpu.svg
+
+sudo py-spy record \
+    --pid 50640 \
+    --duration 60 \
+    --rate 100 \
+    --output gateway_cpu_gil.svg --gil # 只保留持有 GIL 的线程
+```
+
+从生成的火焰图中可以看到 CPU 热点在 `AsyncConnectionPool._assign_requests_to_connections` 上，对应之前 `to_headers` 时间暴增，我们去看一下
+`httpcore/_async/connection_pool.py` 里的 `handle_async_request` 和 `_assign_requests_to_connections` 函数。
+
+**1. 分配连接的开销为什么随并发增长？**
+
+在 httpcore 1.0.9 中，设池内有 N 条连接、M 个请求等待分配。每个待分配请求都要遍历连接池，分别找出可用连接和空闲连接，分配阶段的开销为 O(M × N)。清理阶段还会对每条空闲连接再次遍历全池，最坏为 O(N²)。请求进入和响应关闭时都会触发分配。并发升高时，如果池内连接和待分配请求增多，每次扫描就会更耗时。这些循环同步执行，期间事件循环无法调度其他协程。
+
+**2. 两个请求可能分到同一条空闲连接吗？**
+
+可能。分配时只把连接对象交给请求，直到 HTTP/1.1 真正处理请求时才将连接从 IDLE 改为 ACTIVE。因此，即使按顺序分配，两个请求也可能选中同一条空闲连接。先占用的请求可以继续发送，另一个请求若发现连接已被占用，就会触发 `ConnectionNotAvailable`，清除分配结果并重新扫描连接池。
+
+**3. 为什么 `to_headers` /`to_connection` 很长？**
+
+`to_connection` 从调用 HTTPX 的 `send()` 计到最后一次取得连接对象，包括池扫描、关闭过期连接、调度等待和可能的重新分配。
+
+一个合理的假设：
+
+```
+并发增加
+    ↓
+多个请求竞争同一条空闲连接，连接池的请求数和连接数增加
+    ↓
+ConnectionNotAvailable 次数增加，连接池遍历开销增加
+    ↓
+反复执行 _assign_requests_to_connections()
+    ↓
+重复遍历连接池，增加 CPU 和协程调度开销
+    ↓
+EventLoop Lag 增加
+    ↓
+连接占用、释放和重新分配进一步延迟
+    ↓
+TTFT 出现明显长尾
+```
+
+## 6. 针对热点进行优化
+
+
 
 **局限：** 本实验的请求只有 0.34 秒，远短于真实 LLM 请求，容量应按请求速率理解，不能直接换算成线上并发数。三个进程同机运行，也会互相影响。
 
