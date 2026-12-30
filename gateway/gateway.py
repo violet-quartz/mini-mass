@@ -5,6 +5,7 @@ from dataclasses import asdict
 import json
 import os
 import re
+from itertools import cycle
 from pathlib import Path
 from time import monotonic_ns
 from uuid import uuid4
@@ -56,25 +57,29 @@ async def lifespan(app: FastAPI):
         quotas = json.load(f)
     app.state.rate_limiter = TenantRateLimiter(quotas)
 
-    client = httpx.AsyncClient(
-        timeout=httpx.Timeout(
-            connect=3.0,
-            read=max(60.0, TIMEOUTS.total + 1),
-            write=10.0,
-            pool=5.0
-        ),
-        limits=httpx.Limits(
-            max_connections=1000,
-            max_keepalive_connections=100,
-            keepalive_expiry=30
-        )
+    count = int(os.getenv("UPSTREAM_CLIENT_COUNT", "4"))
+    if not 1 <= count <= 1000:
+        raise ValueError("UPSTREAM_CLIENT_COUNT must be between 1 and 1000")
+
+    timeout = httpx.Timeout(
+        connect=3.0, read=max(60.0, TIMEOUTS.total + 1), write=10.0, pool=5.0
     )
-    app.state.http_client = client
-    try:
+    # Split the original per-worker budgets, including any remainder.
+    connections, extra = divmod(1000, count)
+    keepalive, extra_idle = divmod(100, count)
+    async with AsyncExitStack() as stack:
+        clients = []
+        for i in range(count):
+            limits = httpx.Limits(
+                max_connections=connections + (i < extra),
+                max_keepalive_connections=keepalive + (i < extra_idle),
+                keepalive_expiry=30,
+            )
+            client = httpx.AsyncClient(timeout=timeout, limits=limits)
+            clients.append(await stack.enter_async_context(client))
+        app.state.http_clients = cycle(clients)
         async with runtime_monitor("gateway"):
             yield
-    finally:
-        await client.aclose()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -499,7 +504,7 @@ async def proxy(request: Request):
         payload["max_tokens"] = 1024
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    client = request.app.state.http_client
+    client = next(request.app.state.http_clients)
     headers = {
         name: request.headers[name]
         for name in FORWARDED_HEADERS

@@ -1,3 +1,4 @@
+from itertools import cycle
 import asyncio
 import json
 import sqlite3
@@ -100,9 +101,10 @@ class RequestRecordTests(unittest.IsolatedAsyncioTestCase):
         state.tokenizer.apply_chat_template.return_value = [1, 2]
         state.rate_limiter = TenantRateLimiter({"tenant": {"rpm": 10, "tpm": 100}})
         self.handler = Mock()
-        state.http_client = await self.enterAsyncContext(httpx.AsyncClient(
+        upstream_client = await self.enterAsyncContext(httpx.AsyncClient(
             transport=httpx.MockTransport(self.handler)
         ))
+        state.http_clients = cycle([upstream_client])
         self.enterContext(patch.object(app, "state", state))
         self.client = await self.enterAsyncContext(httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),

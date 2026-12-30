@@ -1,3 +1,4 @@
+from itertools import cycle
 import json
 import unittest
 from unittest.mock import Mock, patch
@@ -36,13 +37,14 @@ class GatewayRateLimitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_authenticated_tenant_without_quota(self):
         app.state.auth.authenticate.return_value = AuthResult(tenantId="unconfigured")
-        app.state.http_client = Mock()
+        upstream_client = Mock()
+        app.state.http_clients = cycle([upstream_client])
         before = limiter.borrowed_tokens
         response = await self.send(20)
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()["error"]["code"], "tenant_quota_not_configured")
         self.assertNotIn("retry-after", response.headers)
-        app.state.http_client.send.assert_not_called()
+        upstream_client.send.assert_not_called()
         self.assertEqual(limiter.borrowed_tokens, before)
 
     async def test_oversized_prompt_plus_output_takes_priority_over_rpm(self):

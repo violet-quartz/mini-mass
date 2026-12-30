@@ -1,3 +1,4 @@
+from itertools import cycle
 import asyncio
 import json
 import unittest
@@ -65,9 +66,10 @@ class GatewayTimeoutTests(unittest.IsolatedAsyncioTestCase):
             if self.stream is None:
                 await asyncio.sleep(10)
             return httpx.Response(200, stream=self.stream)
-        state.http_client = await self.enterAsyncContext(httpx.AsyncClient(
+        upstream_client = await self.enterAsyncContext(httpx.AsyncClient(
             transport=httpx.MockTransport(upstream)
         ))
+        state.http_clients = cycle([upstream_client])
         self.enterContext(patch.object(app, "state", state))
         self.client = await self.enterAsyncContext(httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://gateway"
