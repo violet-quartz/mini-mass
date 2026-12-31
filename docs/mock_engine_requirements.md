@@ -7,7 +7,7 @@
 ## 2. 支持功能
 
 - 可配置 TTFT、TPOT、输出长度
-- 可配置的启动延迟，并且在启动完成前 /health 返回未就绪
+- 通过 `ENGINE_START_SECONDS` 配置启动延迟。HTTP 服务开始监听后，模拟引擎就绪前 `/health` 返回 503。
 - 可配置最大运行数
 - 延迟随并发变化，用 T(b) 让 TPOT 随 running 数增大而变长
 ```math
@@ -27,7 +27,7 @@ T(b) 是 decode 阶段的单步耗时，在 memory bound 的情况下上述公�
 | Interface | Requirement |
 |---|---|
 | POST /v1/chat/completions | 接收 Gateway 使用的模型、messages、输出上限、stream 和 stream_options；返回 OpenAI-compatible SSE |
-| GET /health | 服务健康检查 |
+| GET /health | 就绪返回 200，启动中或不健康时返回 503。两种响应体均为空，探测方只检查状态码。 |
 | GET /metrics | 暴露模拟 Engine 的聚合指标 |
 
 ## 4. 其他

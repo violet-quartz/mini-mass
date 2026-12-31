@@ -573,3 +573,7 @@ async def metrics():
         content=generate_latest(registry),
         headers={"Content-Type": CONTENT_TYPE_LATEST}
     )
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}

@@ -1,11 +1,15 @@
 import asyncio
+import logging
 import os
+import signal
 import time
 from contextlib import asynccontextmanager, suppress
+from enum import StrEnum
 from typing import Annotated, List
 
 from anyio import CancelScope
 from fastapi import FastAPI, Header, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
@@ -30,12 +34,41 @@ from runtime_monitor import runtime_monitor
 from streaming_response import QueueStreamingResponse
 from tokenizer_utils import count_prompt_tokens, load_tokenizer
 
+startup_seconds = float(os.getenv("ENGINE_START_SECONDS", 0))
+
+
+class EngineStatus(StrEnum):
+    STARTING = "starting"
+    HEALTHY = "healthy"
+    UNHEALTHY = "unhealthy"
+
+
+async def initialize_engine(app: FastAPI):
+    try:
+        await asyncio.sleep(startup_seconds)
+    except Exception:
+        app.state.status = EngineStatus.UNHEALTHY
+        logging.getLogger(__name__).exception("Engine initialization failed")
+        # Lifespan startup has already completed. Ask Uvicorn to shut down.
+        signal.raise_signal(signal.SIGTERM)
+        return
+    app.state.status = EngineStatus.HEALTHY
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.status = EngineStatus.STARTING
     app.state.tokenizer = await load_tokenizer()
-    async with runtime_monitor("engine"):
-        yield
+    init_task = asyncio.create_task(initialize_engine(app))
+
+    try:
+        async with runtime_monitor("engine"):
+            yield
+    finally:
+        if not init_task.done():
+            init_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await init_task
 
 
 app = FastAPI(lifespan=lifespan)
@@ -276,8 +309,17 @@ async def chat_completions(
     body: ChatCompletionRequest,
     x_request_id: Annotated[str, Header()],
     x_mock_fault: Annotated[str | None, Header()] = None):
-    # raw_body = await request.body()
-    # print(f"raw_body={raw_body.decode('utf-8')}")
+    status = request.app.state.status
+    if status != EngineStatus.HEALTHY:
+        return JSONResponse(
+            status_code=503,
+            content={"error": {
+                "message": f"Engine is {status}",
+                "type": "server_error",
+                "code": "engine_not_ready",
+            }},
+        )
+
     return QueueStreamingResponse(
         generate_output(body, body.stream_options, x_request_id, request.app.state.tokenizer, x_mock_fault),
         media_type="text/event-stream"
@@ -289,3 +331,15 @@ async def metrics():
         content=generate_latest(registry),
         headers={"Content-Type": CONTENT_TYPE_LATEST}
     )
+
+
+@app.get(
+    "/health",
+    response_class=Response,
+    responses={503: {"description": "Engine is starting or unhealthy"}},
+)
+async def health(request: Request):
+    if request.app.state.status == EngineStatus.HEALTHY:
+        return Response(status_code=200)
+
+    return Response(status_code=503)
