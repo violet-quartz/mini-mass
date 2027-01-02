@@ -31,3 +31,5 @@ LOGO=ubuntu-logo
 curl -fsSL https://get.docker.com | sh
 curl -sfL https://get.k3s.io | sh -
 ```
+
+## 部署架构
