@@ -39,7 +39,7 @@ curl -sfL https://get.k3s.io | sh -
 
 ## 3. 实验
 
-代码 commit：
+代码 commit：87e81a41882bda3ba6281839cfa9cfea89e48b49
 
 ### 3.1 构建 Docker 镜像
 
