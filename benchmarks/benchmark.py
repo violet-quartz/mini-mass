@@ -45,7 +45,7 @@ async def send_request(
     headers = {
         "X-Request-ID": f"client{client_id}-{request_id}"
     }
-    key = API_KEY if url in (ENGINE_URL, GATEWAY_URL) else os.getenv("BENCHMARK_API_KEY")
+    key = API_KEY
     if key:
         headers["Authorization"] = f"Bearer {key}"
     body = {
